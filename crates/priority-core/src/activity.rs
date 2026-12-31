@@ -1,0 +1,167 @@
+use serde::{Deserialize, Serialize};
+
+/// Role a signal plays in a layered desktop snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityLayer {
+    /// Focused window receiving keyboard/mouse input.
+    Primary,
+    /// Uncovered secondary window (tiled sibling or picture-in-picture).
+    Visible,
+    /// Process currently outputting audio via WASAPI.
+    Audio,
+    /// Derived activity state (idle, passive media, focus lock).
+    State,
+}
+
+impl ActivityLayer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Visible => "visible",
+            Self::Audio => "audio",
+            Self::State => "state",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "primary" => Some(Self::Primary),
+            "visible" => Some(Self::Visible),
+            "audio" => Some(Self::Audio),
+            "state" => Some(Self::State),
+            _ => None,
+        }
+    }
+}
+
+/// High-level presence state derived from input idle and media signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    Active,
+    PassiveMedia,
+    Idle,
+}
+
+/// Metadata for a single captured window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub exe: String,
+    pub title: String,
+    pub pid: u32,
+    pub is_fullscreen: bool,
+}
+
+/// Active audio output session tied to a process executable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AudioSession {
+    pub exe: String,
+    pub pid: u32,
+}
+
+/// Complete layered observation emitted by a `SignalSource`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSnapshot {
+    pub timestamp_ms: i64,
+    pub primary: Option<WindowInfo>,
+    pub visible: Vec<WindowInfo>,
+    pub audio: Vec<AudioSession>,
+    pub workspace: Option<String>,
+    pub idle_ms: u64,
+}
+
+impl SignalSnapshot {
+    pub fn has_active_media(&self) -> bool {
+        let primary_fullscreen = self
+            .primary
+            .as_ref()
+            .is_some_and(|window| window.is_fullscreen);
+        !self.audio.is_empty() || primary_fullscreen
+    }
+
+    pub fn presence_state(&self, afk_threshold_ms: u64) -> PresenceState {
+        if self.idle_ms < afk_threshold_ms {
+            return PresenceState::Active;
+        }
+
+        if self.has_active_media() {
+            return PresenceState::PassiveMedia;
+        }
+
+        PresenceState::Idle
+    }
+}
+
+/// Coalesced time interval written to SQLite.
+///
+/// Storing `(start_ms, end_ms)` spans keeps disk usage compact while preserving
+/// timeline precision. Strings are interned inside `priority-core::store`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySpan {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub layer: ActivityLayer,
+    pub exe: String,
+    pub title: String,
+    pub workspace: Option<String>,
+    pub presence: PresenceState,
+}
+
+impl ActivitySpan {
+    pub fn duration_ms(&self) -> i64 {
+        (self.end_ms - self.start_ms).max(0)
+    }
+
+    pub fn matches_state(&self, other: &Self) -> bool {
+        self.layer == other.layer
+            && self.exe == other.exe
+            && self.title == other.title
+            && self.workspace == other.workspace
+            && self.presence == other.presence
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_prevents_false_afk() {
+        let snapshot = SignalSnapshot {
+            timestamp_ms: 0,
+            primary: Some(WindowInfo {
+                exe: "chrome.exe".to_owned(),
+                title: "Blender Tutorial - YouTube".to_owned(),
+                pid: 42,
+                is_fullscreen: false,
+            }),
+            visible: Vec::new(),
+            audio: vec![AudioSession {
+                exe: "chrome.exe".to_owned(),
+                pid: 42,
+            }],
+            workspace: None,
+            idle_ms: 300_000,
+        };
+
+        assert_eq!(
+            snapshot.presence_state(180_000),
+            PresenceState::PassiveMedia
+        );
+    }
+
+    #[test]
+    fn silence_and_inactivity_mark_idle() {
+        let snapshot = SignalSnapshot {
+            timestamp_ms: 0,
+            primary: None,
+            visible: Vec::new(),
+            audio: Vec::new(),
+            workspace: None,
+            idle_ms: 300_000,
+        };
+
+        assert_eq!(snapshot.presence_state(180_000), PresenceState::Idle);
+    }
+}
