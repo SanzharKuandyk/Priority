@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use priority_core::focus::FocusStatus;
 use priority_core::goal::GoalKind;
 use priority_core::report::{format_duration, peak_hours_grid};
@@ -11,6 +11,8 @@ use crate::ui::state::{ReportRange, UiAction, UiState};
 use crate::ui::theme::{Palette, card_frame, compact_card_frame, pill, section_heading};
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const KPI_GAP: f32 = 10.0;
+const KPI_HEIGHT: f32 = 82.0;
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     ui.horizontal(|ui| {
@@ -42,7 +44,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 state.pending_actions.push(UiAction::SetReportRange(range));
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Export Markdown").clicked() {
                 state.pending_actions.push(UiAction::ExportMarkdown);
             }
@@ -62,7 +64,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
         .filter(|s| s.status == FocusStatus::Completed)
         .collect();
     let avg_purity = if completed_sessions.is_empty() {
-        "—".to_owned()
+        "-".to_owned()
     } else {
         let pct = completed_sessions
             .iter()
@@ -73,32 +75,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     };
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.columns(5, |cols| {
-            metric_card(
-                &mut cols[0],
-                "Tracked",
-                &format_duration(total_ms),
-                Palette::TEXT,
-            );
-            metric_card(
-                &mut cols[1],
-                "Active",
-                &format_duration(active_ms),
-                Palette::ACCENT,
-            );
-            metric_card(
-                &mut cols[2],
-                "Passive media",
-                &format_duration(media_ms),
-                Palette::LEARN,
-            );
-            metric_card(
-                &mut cols[3],
-                "Focus sessions",
-                &completed_sessions.len().to_string(),
-                Palette::PROJECT,
-            );
-            metric_card(&mut cols[4], "Avg purity", &avg_purity, Palette::MET);
+        let avail_w = ui.available_width();
+        let kpi_w = ((avail_w - KPI_GAP * 4.0) / 5.0).max(110.0);
+        let tracked_str = format_duration(total_ms);
+        let active_str = format_duration(active_ms);
+        let media_str = format_duration(media_ms);
+        let sessions_str = completed_sessions.len().to_string();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = KPI_GAP;
+            for (label, value, color) in [
+                ("Tracked", tracked_str.as_str(), Palette::TEXT),
+                ("Active", active_str.as_str(), Palette::ACCENT),
+                ("Passive media", media_str.as_str(), Palette::LEARN),
+                ("Focus sessions", sessions_str.as_str(), Palette::PROJECT),
+                ("Avg purity", avg_purity.as_str(), Palette::MET),
+            ] {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(kpi_w, KPI_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        metric_card(ui, label, value, color, kpi_w, KPI_HEIGHT);
+                    },
+                );
+            }
         });
 
         ui.add_space(18.0);
@@ -108,9 +108,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
         peak_hours_heatmap(ui, state);
 
         ui.add_space(18.0);
-        ui.columns(2, |cols| {
-            top_apps_column(&mut cols[0], state);
-            sessions_column(&mut cols[1], state);
+        let half_gap = 14.0;
+        let half_w = ((ui.available_width() - half_gap) * 0.5).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = half_gap;
+            ui.allocate_ui_with_layout(
+                Vec2::new(half_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| top_apps_column(ui, state),
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(half_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| sessions_column(ui, state),
+            );
         });
     });
 }
@@ -127,6 +138,7 @@ fn goal_vs_actual_chart(ui: &mut egui::Ui, state: &UiState) {
     ui.add_space(6.0);
 
     card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
         for goal in &state.goals {
             let actual_ms = totals.get(&goal.id).copied().unwrap_or(0);
             let target_ms = i64::from(goal.target_mins) * 60_000 * days;
@@ -146,7 +158,7 @@ fn goal_vs_actual_chart(ui: &mut egui::Ui, state: &UiState) {
                     [130.0, 20.0],
                     egui::Label::new(RichText::new(&goal.name).color(Palette::TEXT)),
                 );
-                let bar_w = (ui.available_width() - 185.0).max(120.0);
+                let bar_w = (ui.available_width() - 190.0).max(120.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), Sense::hover());
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(3), Palette::TRACK);
@@ -187,7 +199,7 @@ fn peak_hours_heatmap(ui: &mut egui::Ui, state: &UiState) {
 
     ui.horizontal(|ui| {
         section_heading(ui, "PEAK HOURS HEATMAP");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new("More").size(10.5).color(Palette::FAINT));
             for intensity in [1.0, 0.72, 0.45, 0.22, 0.0] {
                 let c = if intensity == 0.0 {
@@ -204,6 +216,7 @@ fn peak_hours_heatmap(ui: &mut egui::Ui, state: &UiState) {
     ui.add_space(6.0);
 
     card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
         let label_w = 34.0;
         let gap = 3.0;
         let avail = (ui.available_width() - label_w).max(240.0);
@@ -251,7 +264,7 @@ fn peak_hours_heatmap(ui: &mut egui::Ui, state: &UiState) {
                     && r.contains(pos)
                 {
                     hover_tip = Some(format!(
-                        "{} {:02}:00 · {}",
+                        "{} {:02}:00 | {}",
                         WEEKDAYS[day],
                         hr,
                         format_duration(ms)
@@ -280,6 +293,7 @@ fn top_apps_column(ui: &mut egui::Ui, state: &UiState) {
 
     if state.range_rollups.is_empty() {
         card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(RichText::new("No rollups recorded in this range yet.").color(Palette::MUTED));
         });
         return;
@@ -296,9 +310,10 @@ fn top_apps_column(ui: &mut egui::Ui, state: &UiState) {
     for (exe, ms) in sorted.into_iter().take(10) {
         let frac = (ms as f32 / max_ms as f32).clamp(0.02, 1.0);
         let resp = compact_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(exe).color(Palette::TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format_duration(ms))
                             .monospace()
@@ -327,6 +342,7 @@ fn sessions_column(ui: &mut egui::Ui, state: &UiState) {
 
     if state.recent_sessions.is_empty() {
         card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("No focus sessions yet. Start one from the Today tab.")
                     .color(Palette::MUTED),
@@ -348,10 +364,11 @@ fn sessions_column(ui: &mut egui::Ui, state: &UiState) {
         };
 
         compact_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(goal_name).strong().color(Palette::TEXT));
                 pill(ui, &format!("{:?}", session.status), Palette::MUTED);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     pill(ui, &format!("{purity:.0}%"), purity_color);
                     ui.label(
                         RichText::new(format_duration(dur))
@@ -374,8 +391,20 @@ fn sessions_column(ui: &mut egui::Ui, state: &UiState) {
     }
 }
 
-fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, accent: egui::Color32) {
+fn metric_card(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+) {
+    let inner_w = (width - 32.0).max(60.0);
+    let inner_h = (height - 32.0).max(32.0);
+
     card_frame().show(ui, |ui| {
+        ui.set_min_size(Vec2::new(inner_w, inner_h));
+        ui.set_max_size(Vec2::new(inner_w, inner_h));
         ui.label(RichText::new(label).size(11.5).color(Palette::MUTED));
         ui.add_space(4.0);
         ui.label(

@@ -1,26 +1,51 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use eframe::egui::{self, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 use priority_core::focus::FocusMode;
 use priority_core::goal::{Goal, GoalKind, GoalProgress, GoalRuntimeState};
 use priority_core::report::{format_duration, format_timer};
 
 use crate::ui::state::{FocusPreset, Tab, UiAction, UiState};
 use crate::ui::theme::{
-    Palette, card_frame, compact_card_frame, group_color, pill, primary_button, section_heading,
+    Palette, audio_pill, card_frame, compact_card_frame, group_color, pill, primary_button,
+    section_heading, status_dot,
 };
+
+const HERO_CARD_HEIGHT: f32 = 166.0;
+const CARD_GAP: f32 = 14.0;
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.columns(2, |cols| {
-            active_card(&mut cols[0], state);
-            focus_card(&mut cols[1], state);
-        });
-        ui.add_space(20.0);
-
         if state.goals.is_empty() {
-            empty_goals_card(ui, state);
-        } else {
+            onboarding_card(ui, state);
+            ui.add_space(16.0);
+        }
+
+        // Two pixel-identical width & height hero cards.
+        let avail_w = ui.available_width();
+        let col_w = ((avail_w - CARD_GAP) * 0.5).max(260.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, HERO_CARD_HEIGHT),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    active_card(ui, state, col_w, HERO_CARD_HEIGHT);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, HERO_CARD_HEIGHT),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    focus_card(ui, state, col_w, HERO_CARD_HEIGHT);
+                },
+            );
+        });
+        ui.add_space(22.0);
+
+        if !state.goals.is_empty() {
             let targets: Vec<Goal> = state
                 .goals
                 .iter()
@@ -28,7 +53,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 .cloned()
                 .collect();
             if !targets.is_empty() {
-                section_heading(ui, "DAILY GOALS");
+                ui.horizontal(|ui| {
+                    section_heading(ui, "DAILY GOALS");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Click any goal to start focus or log time")
+                                .size(11.0)
+                                .color(Palette::FAINT),
+                        );
+                    });
+                });
                 ui.add_space(6.0);
                 for goal in &targets {
                     if let Some(progress) = state
@@ -74,33 +108,97 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     });
 }
 
-fn active_card(ui: &mut egui::Ui, state: &mut UiState) {
+fn onboarding_card(ui: &mut egui::Ui, state: &mut UiState) {
     card_frame().show(ui, |ui| {
-        ui.set_min_height(104.0);
-        if let Some(live) = state.live.as_ref() {
-            let exe = live.active_exe.as_deref().unwrap_or("No active window");
+        ui.set_width(ui.available_width());
+        section_heading(ui, "GET STARTED WITH PRIORITY");
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Set your daily commitments once. Priority tracks your apps automatically in the background.")
+                .size(14.0)
+                .strong()
+                .color(Palette::TEXT),
+        );
+        ui.add_space(10.0);
+
+        for (step, text) in [
+            ("1.", "Add goals below (e.g. Coding 2h, Blender 1h, Gaming <= 1h 30m)."),
+            ("2.", "Use your PC normally - unmatched apps appear under Unassigned for 1-click linking."),
+            ("3.", "Optionally start a Focus Timer on the right to track Focus Purity while you work."),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(step).strong().color(Palette::ACCENT));
+                ui.label(RichText::new(text).size(12.5).color(Palette::MUTED));
+            });
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary_button("Add Starter Goals")).clicked() {
+                state.pending_actions.push(UiAction::SeedStarterGoals);
+            }
+            if ui.button("Create Custom Goal").clicked() {
+                state.start_new_goal();
+                state.active_tab = Tab::Goals;
+            }
+        });
+    });
+}
+
+fn active_card(ui: &mut egui::Ui, state: &mut UiState, width: f32, height: f32) {
+    let inner_w = (width - 32.0).max(120.0);
+    let inner_h = (height - 32.0).max(80.0);
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_size(Vec2::new(inner_w, inner_h));
+        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+        if let Some(live) = state.live.clone() {
+            let exe = live.active_exe.as_deref().unwrap_or("Waiting for activity");
             let title = live
                 .active_title
                 .as_deref()
                 .filter(|t| !t.is_empty())
-                .unwrap_or("Idle or untitled");
+                .unwrap_or("Switch to another app to record activity");
+
+            let matched_ids = state.active_goal_ids();
+            let matched_goal_name = matched_ids
+                .first()
+                .map(|id| state.goal_name(*id).to_owned());
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(10.0).color(Palette::ACCENT));
+                status_dot(ui, Palette::ACCENT, true);
                 ui.label(
-                    RichText::new(format!("LIVE · {:?}", live.presence).to_uppercase())
+                    RichText::new(format!("LIVE | {:?}", live.presence).to_uppercase())
                         .size(10.5)
                         .strong()
                         .color(Palette::ACCENT),
                 );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(name) = matched_goal_name.as_deref() {
+                        pill(ui, name, Palette::MET);
+                    } else if live.active_exe.is_some() {
+                        pill(ui, "Unassigned", Palette::WARN);
+                    }
+                });
             });
-            ui.add_space(8.0);
-            ui.label(RichText::new(exe).size(20.0).strong().color(Palette::TEXT));
+
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(exe)
+                        .size(20.0)
+                        .strong()
+                        .color(Palette::TEXT),
+                )
+                .truncate(),
+            );
             ui.add_space(2.0);
             ui.add(
                 egui::Label::new(RichText::new(title).size(12.5).color(Palette::MUTED)).truncate(),
             );
-            ui.add_space(8.0);
+
+            ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 if let Some(ws) = live.workspace.as_deref() {
                     pill(ui, &format!("ws {ws}"), Palette::ACCENT);
@@ -109,41 +207,36 @@ fn active_card(ui: &mut egui::Ui, state: &mut UiState) {
                     pill(ui, "Fullscreen", Palette::PROJECT);
                 }
                 if live.visible_count > 0 {
-                    pill(
-                        ui,
-                        &format!("{} visible", live.visible_count),
-                        Palette::MUTED,
-                    );
+                    pill(ui, &format!("{} visible", live.visible_count), Palette::MUTED);
                 }
                 if !live.audio_exes.is_empty() {
-                    pill(
-                        ui,
-                        &format!("♪ {}", live.audio_exes.join(", ")),
-                        Palette::LEARN,
-                    );
+                    audio_pill(ui, &live.audio_exes.join(", "), Palette::LEARN);
                 }
             });
         } else {
+            ui.horizontal(|ui| {
+                status_dot(ui, Palette::WARN, false);
+                ui.label(
+                    RichText::new("TRACKER OFFLINE")
+                        .size(10.5)
+                        .strong()
+                        .color(Palette::WARN),
+                );
+            });
+            ui.add_space(10.0);
             ui.label(
-                RichText::new("○ TRACKER OFFLINE")
-                    .size(10.5)
-                    .strong()
-                    .color(Palette::WARN),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Background tracker isn't running")
-                    .size(16.0)
+                RichText::new("Background tracker is paused")
+                    .size(17.0)
                     .strong()
                     .color(Palette::TEXT),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(state.db_path.display().to_string())
-                    .size(11.5)
-                    .color(Palette::FAINT),
+                RichText::new("Start it once and it runs silently (~2.5 MB RAM) even after you close this window.")
+                    .size(12.0)
+                    .color(Palette::MUTED),
             );
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             if ui.add(primary_button("Start Tracker")).clicked() {
                 state.pending_actions.push(UiAction::StartDaemon);
             }
@@ -151,18 +244,28 @@ fn active_card(ui: &mut egui::Ui, state: &mut UiState) {
     });
 }
 
-fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
+fn focus_card(ui: &mut egui::Ui, state: &mut UiState, width: f32, height: f32) {
+    let inner_w = (width - 32.0).max(120.0);
+    let inner_h = (height - 32.0).max(80.0);
+
     card_frame().show(ui, |ui| {
-        ui.set_min_height(104.0);
+        ui.set_min_size(Vec2::new(inner_w, inner_h));
+        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
         if state.goals.is_empty() {
-            section_heading(ui, "FOCUS TIMER");
-            ui.add_space(12.0);
+            section_heading(ui, "FOCUS SESSION");
+            ui.add_space(10.0);
             ui.label(
-                RichText::new(
-                    "Create or seed a goal to start timed focus sessions with purity tracking.",
-                )
-                .size(12.5)
-                .color(Palette::MUTED),
+                RichText::new("No goals configured yet")
+                    .size(16.0)
+                    .strong()
+                    .color(Palette::TEXT),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Once you add a goal, start a 25m/45m/Pomodoro/Flowtime timer here to pin your goal and measure Focus Purity.")
+                    .size(12.0)
+                    .color(Palette::MUTED),
             );
             return;
         }
@@ -209,12 +312,13 @@ fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
             };
 
             ui.horizontal(|ui| {
-                progress_ring(ui, 48.0, ring_frac, ring_color);
+                progress_ring(ui, 50.0, ring_frac, ring_color);
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
+                        status_dot(ui, Palette::MET, true);
                         ui.label(
-                            RichText::new(format!("FOCUSING · {}", goal_name.to_uppercase()))
+                            RichText::new(format!("FOCUSING | {}", goal_name.to_uppercase()))
                                 .size(10.5)
                                 .strong()
                                 .color(Palette::MET),
@@ -230,12 +334,12 @@ fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
                     );
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.focus_note)
-                        .hint_text("What are you finishing?")
-                        .desired_width((ui.available_width() - 155.0).max(120.0)),
+                        .hint_text("Optional note: what are you finishing?")
+                        .desired_width((inner_w - 150.0).max(110.0)),
                 );
                 if ui.add(primary_button("Done")).clicked() {
                     state.pending_actions.push(UiAction::CompleteFocus);
@@ -250,10 +354,23 @@ fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
             return;
         }
 
-        section_heading(ui, "FOCUS TIMER");
-        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            section_heading(ui, "FOCUS SESSION");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Pin a goal & measure purity")
+                        .size(11.0)
+                        .color(Palette::FAINT),
+                );
+            });
+        });
+        ui.add_space(10.0);
 
-        let goal_choices: Vec<_> = state.goals.iter().map(|g| (g.id, g.name.clone())).collect();
+        let goal_choices: Vec<_> = state
+            .goals
+            .iter()
+            .map(|g| (g.id, g.name.clone()))
+            .collect();
         let selected_label = state
             .focus_goal_id
             .and_then(|id| goal_choices.iter().find(|(gid, _)| *gid == id))
@@ -261,15 +378,16 @@ fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
             .unwrap_or("Pick goal");
 
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Goal").size(12.0).color(Palette::MUTED));
             egui::ComboBox::from_id_salt("focus_goal_pick")
                 .selected_text(selected_label)
-                .width(160.0)
+                .width(155.0)
                 .show_ui(ui, |ui| {
                     for (id, name) in &goal_choices {
                         ui.selectable_value(&mut state.focus_goal_id, Some(*id), name);
                     }
                 });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(goal_id) = state.focus_goal_id
                     && ui.add(primary_button("Start Focus")).clicked()
                 {
@@ -280,7 +398,7 @@ fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             for preset in [
                 FocusPreset::Countdown25,
@@ -300,45 +418,24 @@ fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
                 } else {
                     Palette::MUTED
                 };
-                let btn =
-                    egui::Button::new(RichText::new(preset.label()).size(11.5).color(text_color))
-                        .fill(fill)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if selected {
-                                Palette::ACCENT.linear_multiply(0.45)
-                            } else {
-                                Palette::BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(12));
+                let btn = egui::Button::new(
+                    RichText::new(preset.label()).size(11.5).color(text_color),
+                )
+                .fill(fill)
+                .stroke(Stroke::new(
+                    1.0,
+                    if selected {
+                        Palette::ACCENT.linear_multiply(0.45)
+                    } else {
+                        Palette::BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CornerRadius::same(12));
                 if ui.add(btn).clicked() {
                     state.focus_preset = preset;
                 }
             }
         });
-    });
-}
-
-fn empty_goals_card(ui: &mut egui::Ui, state: &mut UiState) {
-    card_frame().show(ui, |ui| {
-        ui.label(
-            RichText::new("No goals yet")
-                .size(16.0)
-                .strong()
-                .color(Palette::TEXT),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(
-                "Seed starter goals (Coding, Blender, Gaming) or build your own in the Goals studio.",
-            )
-            .color(Palette::MUTED),
-        );
-        ui.add_space(12.0);
-        if ui.add(primary_button("Add starter goals")).clicked() {
-            state.pending_actions.push(UiAction::SeedStarterGoals);
-        }
     });
 }
 
@@ -370,8 +467,9 @@ fn goal_row(ui: &mut egui::Ui, state: &mut UiState, goal: &Goal, progress: &Goal
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(9.0).color(accent));
+                status_dot(ui, accent, true);
                 ui.label(
                     RichText::new(&goal.name)
                         .size(14.5)
@@ -379,7 +477,7 @@ fn goal_row(ui: &mut egui::Ui, state: &mut UiState, goal: &Goal, progress: &Goal
                         .color(Palette::TEXT),
                 );
                 pill(ui, &format!("{:?}", goal.group), accent);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     pill(ui, &status, color);
                     ui.add_space(12.0);
                     ui.label(
@@ -414,9 +512,9 @@ fn goal_row(ui: &mut egui::Ui, state: &mut UiState, goal: &Goal, progress: &Goal
                             mins: 30,
                         });
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("Edit in Goals →").color(Palette::ACCENT))
+                            .button(RichText::new("Edit in Goals ->").color(Palette::ACCENT))
                             .clicked()
                         {
                             state.select_goal(goal.id);
@@ -481,8 +579,15 @@ fn progress_ring(ui: &mut egui::Ui, size: f32, fraction: f32, color: egui::Color
 
 fn unassigned_section(ui: &mut egui::Ui, state: &mut UiState) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("●").size(9.0).color(Palette::WARN));
+        status_dot(ui, Palette::WARN, true);
         section_heading(ui, "UNASSIGNED TODAY");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new("Link an app to a goal to auto-track it going forward")
+                    .size(11.0)
+                    .color(Palette::FAINT),
+            );
+        });
     });
     ui.add_space(6.0);
 
@@ -491,6 +596,7 @@ fn unassigned_section(ui: &mut egui::Ui, state: &mut UiState) {
 
     for bucket in state.unassigned.iter().take(6) {
         compact_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&bucket.exe).strong().color(Palette::TEXT));
                 pill(ui, &format_duration(bucket.total_ms), Palette::MUTED);
@@ -505,12 +611,12 @@ fn unassigned_section(ui: &mut egui::Ui, state: &mut UiState) {
                     );
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if goal_choices.is_empty() {
                         return;
                     }
                     egui::ComboBox::from_id_salt(("assign", &bucket.exe))
-                        .selected_text("Assign…")
+                        .selected_text("Assign...")
                         .show_ui(ui, |ui| {
                             for (id, name) in &goal_choices {
                                 if ui.selectable_label(false, name).clicked() {
@@ -544,7 +650,7 @@ fn status_label(progress: &GoalProgress) -> String {
     match progress.state {
         GoalRuntimeState::Met => {
             if progress.streak_days > 0 {
-                format!("Met · {}d", progress.streak_days)
+                format!("Met | {}d", progress.streak_days)
             } else {
                 "Met".to_owned()
             }
@@ -555,7 +661,7 @@ fn status_label(progress: &GoalProgress) -> String {
         GoalRuntimeState::NearCap | GoalRuntimeState::Active | GoalRuntimeState::Scheduled => {
             if progress.streak_days > 0 {
                 format!(
-                    "{} left · {}d",
+                    "{} left | {}d",
                     format_duration(progress.remaining_ms()),
                     progress.streak_days
                 )

@@ -1,4 +1,9 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Visuals};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, Vec2, Visuals,
+};
 use priority_core::goal::GoalGroup;
 
 /// Sculpted dark palette following `DESIGN.md`: restrained surfaces, crisp borders, semantic color.
@@ -12,8 +17,8 @@ impl Palette {
     pub const BORDER: Color32 = Color32::from_rgb(42, 48, 60);
     pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(32, 36, 46);
     pub const TEXT: Color32 = Color32::from_rgb(234, 237, 243);
-    pub const MUTED: Color32 = Color32::from_rgb(138, 146, 163);
-    pub const FAINT: Color32 = Color32::from_rgb(94, 102, 118);
+    pub const MUTED: Color32 = Color32::from_rgb(142, 150, 168);
+    pub const FAINT: Color32 = Color32::from_rgb(98, 106, 124);
 
     pub const ACCENT: Color32 = Color32::from_rgb(116, 158, 248);
     pub const LEARN: Color32 = Color32::from_rgb(98, 200, 210);
@@ -53,10 +58,44 @@ pub fn compact_card_frame() -> egui::Frame {
 pub fn section_heading(ui: &mut egui::Ui, title: &str) {
     ui.label(
         RichText::new(title)
-            .size(10.5)
+            .size(11.0)
             .strong()
             .color(Palette::FAINT),
     );
+}
+
+/// Draws a crisp vector status dot (filled or hollow ring) so it never depends on font glyphs.
+pub fn status_dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
+    let center = rect.center();
+    if filled {
+        ui.painter().circle_filled(center, 3.8, color);
+    } else {
+        ui.painter()
+            .circle_stroke(center, 3.6, Stroke::new(1.4, color));
+    }
+}
+
+/// Draws a tiny 3-bar equalizer icon for active audio pills (zero Unicode glyph reliance).
+pub fn audio_bars_icon(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(11.0, 12.0), Sense::hover());
+    let painter = ui.painter();
+    let heights = [5.0, 10.0, 7.0];
+    for (i, h) in heights.iter().enumerate() {
+        let x = rect.left() + i as f32 * 4.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x, rect.bottom() - h - 1.0),
+            Pos2::new(x + 2.2, rect.bottom() - 1.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(1), color);
+    }
+}
+
+/// Draws a small rounded square legend swatch using `Painter`.
+pub fn legend_swatch(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect.shrink(1.0), CornerRadius::same(2), color);
 }
 
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -66,7 +105,22 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(color));
+            ui.label(RichText::new(text).size(11.5).color(color));
+        });
+}
+
+pub fn audio_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.linear_multiply(0.14))
+        .stroke(Stroke::new(1.0, color.linear_multiply(0.28)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                audio_bars_icon(ui, color);
+                ui.label(RichText::new(text).size(11.5).color(color));
+            });
         });
 }
 
@@ -82,6 +136,8 @@ pub fn primary_button(text: &str) -> egui::Button<'_> {
 }
 
 pub fn apply_theme(ctx: &egui::Context) {
+    install_system_fonts(ctx);
+
     let mut visuals = Visuals::dark();
     visuals.panel_fill = Palette::BG;
     visuals.window_fill = Palette::SURFACE_ELEVATED;
@@ -112,4 +168,34 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 28.0;
     ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+/// Loads Windows native `Segoe UI` and `Consolas` when available, keeping default fonts as fallback.
+fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut updated = false;
+
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.insert(0, "segoe_ui".to_owned());
+        }
+        updated = true;
+    }
+
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+            list.insert(0, "consolas".to_owned());
+        }
+        updated = true;
+    }
+
+    if updated {
+        ctx.set_fonts(fonts);
+    }
 }

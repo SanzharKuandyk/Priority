@@ -6,13 +6,14 @@ use priority_core::rule::{Attribution, MatchExpr, Rule, RuleId, preview_match_ms
 use crate::ui::state::{MatcherKind, UiAction, UiState};
 use crate::ui::theme::{
     Palette, card_frame, compact_card_frame, group_color, pill, primary_button, section_heading,
+    status_dot,
 };
 
 const WEEKDAYS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     let total_w = ui.available_width();
-    let sidebar_w = (total_w * 0.30).clamp(210.0, 290.0);
+    let sidebar_w = (total_w * 0.30).clamp(220.0, 290.0);
 
     ui.horizontal_top(|ui| {
         ui.allocate_ui(egui::vec2(sidebar_w, ui.available_height()), |ui| {
@@ -87,7 +88,7 @@ fn sidebar_goal_item(
 ) {
     let selected = state.selected_goal == Some(id);
     let accent = group_color(group);
-    let prefix = if kind == GoalKind::Cap { "≤ " } else { "" };
+    let prefix = if kind == GoalKind::Cap { "<= " } else { "" };
 
     let frame = egui::Frame::new()
         .fill(if selected {
@@ -107,8 +108,9 @@ fn sidebar_goal_item(
         .inner_margin(Margin::symmetric(12, 8));
 
     let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("●").size(8.5).color(accent));
+            status_dot(ui, accent, true);
             ui.label(RichText::new(name).size(13.0).strong().color(if selected {
                 Palette::TEXT
             } else {
@@ -143,6 +145,7 @@ fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
         .id_salt("goal_editor")
         .show(ui, |ui| {
             card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 let heading = if state.goal_draft.id.is_some() {
                     "EDIT GOAL"
                 } else {
@@ -330,7 +333,7 @@ fn rules_section(ui: &mut egui::Ui, state: &mut UiState, goal_id: GoalId) {
 
     if rules.is_empty() {
         ui.label(
-            RichText::new("No rules yet — add one below to auto-track this goal.")
+            RichText::new("No rules yet - add one below to auto-track this goal.")
                 .size(12.0)
                 .color(Palette::FAINT),
         );
@@ -339,6 +342,7 @@ fn rules_section(ui: &mut egui::Ui, state: &mut UiState, goal_id: GoalId) {
     for rule in rules {
         let preview_ms = preview_match_ms(&rule, &state.recent_spans);
         compact_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(describe_matcher(&rule.matcher)).color(Palette::TEXT));
                 if rule.attribution == Attribution::CoCount {

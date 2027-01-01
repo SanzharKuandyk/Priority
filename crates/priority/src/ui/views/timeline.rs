@@ -7,7 +7,9 @@ use priority_core::report::format_duration;
 use priority_core::rule::resolve_goals;
 
 use crate::ui::state::UiState;
-use crate::ui::theme::{Palette, card_frame, compact_card_frame, pill, section_heading};
+use crate::ui::theme::{
+    Palette, card_frame, compact_card_frame, legend_swatch, pill, section_heading,
+};
 
 const MS_PER_DAY: f32 = 86_400_000.0;
 const LANE_HEIGHT: f32 = 30.0;
@@ -54,7 +56,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             for zoom in [4.0f32, 2.0, 1.0] {
                 let selected = (state.timeline_zoom - zoom).abs() < 0.01;
                 let btn = egui::Button::new(
-                    RichText::new(format!("{zoom:.0}×"))
+                    RichText::new(format!("{zoom:.0}x"))
                         .monospace()
                         .size(11.5)
                         .color(if selected {
@@ -96,6 +98,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 
     if filtered.is_empty() {
         card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(RichText::new("No matching spans recorded today yet.").color(Palette::MUTED));
         });
         return;
@@ -112,6 +115,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 };
 
                 compact_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         pill(ui, span.layer.as_str(), Palette::MUTED);
                         pill(ui, &format!("{:?}", span.presence), badge_color);
@@ -147,7 +151,7 @@ fn legend_strip(ui: &mut egui::Ui) {
             ("Idle", Palette::BORDER),
             ("Unassigned", Palette::MUTED.linear_multiply(0.55)),
         ] {
-            ui.label(RichText::new("■").size(10.0).color(color));
+            legend_swatch(ui, color);
             ui.label(RichText::new(label).size(11.0).color(Palette::FAINT));
             ui.add_space(8.0);
         }
@@ -164,10 +168,11 @@ fn draw_graphical_timeline(ui: &mut egui::Ui, state: &UiState) {
 
     let ruler_h = 22.0;
     let total_h = ruler_h + lanes.len() as f32 * (LANE_HEIGHT + LANE_GAP) + 8.0;
-    let base_w = (ui.available_width() - LABEL_COL_W - 24.0).max(400.0);
+    let base_w = (ui.available_width() - LABEL_COL_W - 36.0).max(400.0);
     let track_w = base_w * state.timeline_zoom;
 
     card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
         egui::ScrollArea::horizontal()
             .id_salt("timeline_scroll")
             .show(ui, |ui| {
@@ -235,7 +240,7 @@ fn draw_graphical_timeline(ui: &mut egui::Ui, state: &UiState) {
                             let ws = span
                                 .workspace
                                 .as_deref()
-                                .map(|w| format!(" · ws {w}"))
+                                .map(|w| format!(" | ws {w}"))
                                 .unwrap_or_default();
                             hovered_tip = Some(format!(
                                 "{} ({}){}\n{}",

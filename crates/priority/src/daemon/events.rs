@@ -43,8 +43,31 @@ impl<'a, S: SignalSource> DaemonState<'a, S> {
 
     pub fn capture(&mut self, force_checkpoint: bool) {
         let now_ms = current_epoch_ms();
-        let snapshot = self.source.snapshot(now_ms);
-        self.tracker.ingest(&snapshot);
+        let mut snapshot = self.source.snapshot(now_ms);
+
+        // Ignore Priority's own window so opening the dashboard doesn't overwrite what the user
+        // was actually working on or pollute the timeline/unassigned queue.
+        let is_self_focused = snapshot
+            .primary
+            .as_ref()
+            .is_some_and(|w| w.exe.eq_ignore_ascii_case("priority.exe"));
+        if is_self_focused {
+            snapshot.primary = None;
+            if let Some(prev) = self.last_live.as_ref()
+                && let Some(exe) = prev.active_exe.as_ref()
+            {
+                snapshot.primary = Some(priority_core::activity::WindowInfo {
+                    exe: exe.clone(),
+                    title: prev.active_title.clone().unwrap_or_default(),
+                    pid: 0,
+                    is_fullscreen: prev.is_fullscreen,
+                });
+            }
+        }
+
+        if !is_self_focused {
+            self.tracker.ingest(&snapshot);
+        }
 
         let live = LiveSnapshot::from_snapshot(&snapshot, self.settings.afk_threshold_ms());
         let state_changed = self.last_live.as_ref().is_none_or(|prev| {

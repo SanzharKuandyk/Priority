@@ -25,7 +25,7 @@ use crate::daemon;
 use crate::daemon::platform::local_tz_offset_secs;
 
 use super::state::{GoalDraft, Tab, UiAction, UiState};
-use super::theme::{Palette, apply_theme};
+use super::theme::{Palette, apply_theme, status_dot};
 use super::views;
 
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -606,7 +606,11 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
         } else {
             Palette::FAINT
         };
-        ui.label(RichText::new("●").size(11.0).color(dot_color));
+        status_dot(
+            ui,
+            dot_color,
+            state.live.is_some() || state.running_focus.is_some(),
+        );
         ui.label(
             RichText::new("Priority")
                 .size(16.0)
@@ -704,7 +708,7 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(msg).size(11.5).color(Palette::MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
+                        if ui.small_button("x").clicked() {
                             state.pending_actions.push(UiAction::DismissStatus);
                         }
                     });
@@ -726,7 +730,7 @@ fn command_palette(ui: &mut egui::Ui, state: &mut UiState) {
         .show(ui, |ui| {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut state.palette_query)
-                    .hint_text("Type a command… (Tab, Mode, Focus, Export)")
+                    .hint_text("Type a command... (Tab, Mode, Focus, Export)")
                     .desired_width(f32::INFINITY),
             );
             input.request_focus();
@@ -740,10 +744,10 @@ fn command_palette(ui: &mut egui::Ui, state: &mut UiState) {
                 ("Go to Goals", "tab_goals"),
                 ("Go to Insights", "tab_insights"),
                 ("Create New Goal", "new_goal"),
-                ("Switch Mode → Normal", "mode_normal"),
-                ("Switch Mode → Focus", "mode_focus"),
-                ("Switch Mode → Chill (freeze streaks)", "mode_chill"),
-                ("Switch Mode → Paused", "mode_paused"),
+                ("Switch Mode: Normal", "mode_normal"),
+                ("Switch Mode: Focus", "mode_focus"),
+                ("Switch Mode: Chill (freeze streaks)", "mode_chill"),
+                ("Switch Mode: Paused", "mode_paused"),
                 ("Start Background Tracker", "start_daemon"),
                 ("Export Rollups CSV", "export_csv"),
                 ("Export Report Markdown", "export_md"),
