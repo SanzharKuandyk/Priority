@@ -175,6 +175,13 @@ fn active_card(ui: &mut egui::Ui, state: &mut UiState, width: f32, height: f32) 
                         .color(Palette::ACCENT),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("Stop").size(11.0).color(Palette::MUTED))
+                        .on_hover_text("Stop background tracker cleanly")
+                        .clicked()
+                    {
+                        state.pending_actions.push(UiAction::StopDaemon);
+                    }
                     if let Some(name) = matched_goal_name.as_deref() {
                         pill(ui, name, Palette::MET);
                     } else if live.active_exe.is_some() {

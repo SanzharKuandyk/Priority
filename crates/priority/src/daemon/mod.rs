@@ -10,6 +10,7 @@ mod events;
 mod glazewm;
 mod ipc;
 pub mod platform;
+pub mod startup;
 mod tracker;
 
 use collector::{PlatformSignalSource, SignalSource};

@@ -141,16 +141,21 @@ pub fn run_event_loop<S: SignalSource>(daemon: &mut DaemonState<'_, S>, _aux_int
 
 #[cfg(windows)]
 mod windows_loop {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentThreadId, INFINITE, ResetEvent,
+    };
     use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
-        GetMessageW, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SetTimer, TranslateMessage,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER,
+        KillTimer, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW,
+        PostThreadMessageW, QS_ALLINPUT, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER,
     };
 
     use crate::daemon::collector::SignalSource;
@@ -158,6 +163,7 @@ mod windows_loop {
 
     const TIMER_ID: usize = 1;
     const WM_APP_SIGNAL: u32 = WM_APP + 1;
+    const STOP_EVENT_NAME: &str = "Local\\PriorityDaemonStopEvent";
 
     static LOOP_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -171,6 +177,17 @@ mod windows_loop {
             SetConsoleCtrlHandler(Some(ctrl_handler), 1);
         }
 
+        let stop_wide: Vec<u16> = OsStr::new(STOP_EVENT_NAME)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, stop_wide.as_ptr()) };
+        if !stop_event.is_null() {
+            unsafe {
+                ResetEvent(stop_event);
+            }
+        }
+
         // Capture immediately on startup so the active session starts right away.
         daemon.capture(false);
 
@@ -180,20 +197,32 @@ mod windows_loop {
             unsafe { SetTimer(std::ptr::null_mut(), TIMER_ID, aux_interval_ms as u32, None) };
 
         let mut msg = MSG::default();
-        while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-            let status = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-            if status <= 0 {
-                break;
+        'main: while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            let wait = if !stop_event.is_null() {
+                unsafe { MsgWaitForMultipleObjects(1, &stop_event, 0, INFINITE, QS_ALLINPUT) }
+            } else {
+                WAIT_OBJECT_0 + 1
+            };
+
+            // Named stop event fired (--stop-daemon or UI "Stop Tracker").
+            if !stop_event.is_null() && wait == WAIT_OBJECT_0 {
+                break 'main;
             }
 
-            if msg.message == WM_TIMER || msg.message == WM_APP_SIGNAL {
-                daemon.capture(false);
-                continue;
-            }
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if msg.message == WM_QUIT {
+                    break 'main;
+                }
 
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if msg.message == WM_TIMER || msg.message == WM_APP_SIGNAL {
+                    daemon.capture(false);
+                    continue;
+                }
+
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
 
@@ -204,6 +233,11 @@ mod windows_loop {
         }
         unhook(fg_hook);
         unhook(title_hook);
+        if !stop_event.is_null() {
+            unsafe {
+                CloseHandle(stop_event);
+            }
+        }
 
         daemon.shutdown();
     }

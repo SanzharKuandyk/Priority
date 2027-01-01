@@ -85,7 +85,13 @@ impl PriorityApp {
 
     fn refresh_snapshot(&mut self) {
         self.last_refresh = Instant::now();
-        self.state.live = read_live_snapshot(&self.live_path);
+        self.state.daemon_running = daemon::startup::is_daemon_running();
+        self.state.startup_enabled = daemon::startup::is_windows_startup_enabled();
+        self.state.live = if self.state.daemon_running {
+            read_live_snapshot(&self.live_path)
+        } else {
+            None
+        };
 
         let Some(store) = self.store.as_ref() else {
             return;
@@ -227,6 +233,40 @@ impl PriorityApp {
                     }
                     Err(err) => self.state.status_message = Some(err),
                 },
+                UiAction::StopDaemon => match daemon::startup::signal_stop_daemon() {
+                    Ok(true) => {
+                        self.state.live = None;
+                        self.state.daemon_running = false;
+                        self.state.status_message =
+                            Some("Background tracker stopped cleanly.".to_owned());
+                        needs_refresh = true;
+                    }
+                    Ok(false) => {
+                        self.state.daemon_running = false;
+                        self.state.status_message =
+                            Some("Background tracker was already stopped.".to_owned());
+                    }
+                    Err(err) => self.state.status_message = Some(err),
+                },
+                UiAction::ToggleStartup => {
+                    let result = if self.state.startup_enabled {
+                        daemon::startup::disable_windows_startup().map(|()| false)
+                    } else {
+                        daemon::startup::enable_windows_startup().map(|()| true)
+                    };
+                    match result {
+                        Ok(enabled) => {
+                            self.state.startup_enabled = enabled;
+                            self.state.status_message = Some(if enabled {
+                                "Enabled Start with Windows (PriorityTracker in Task Manager -> Startup apps)."
+                                    .to_owned()
+                            } else {
+                                "Disabled Start with Windows.".to_owned()
+                            });
+                        }
+                        Err(err) => self.state.status_message = Some(err),
+                    }
+                }
                 UiAction::SetMode(mode) => {
                     self.state.mode = mode;
                     self.recompute_progress();
@@ -674,6 +714,31 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 state.pending_actions.push(UiAction::SetMode(next_mode));
             }
 
+            let startup_label = if state.startup_enabled {
+                "Startup: On"
+            } else {
+                "Startup: Off"
+            };
+            let startup_color = if state.startup_enabled {
+                Palette::MET
+            } else {
+                Palette::MUTED
+            };
+            let startup_btn =
+                egui::Button::new(RichText::new(startup_label).size(11.5).color(startup_color))
+                    .fill(Palette::SURFACE)
+                    .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6));
+            if ui
+                .add(startup_btn)
+                .on_hover_text(
+                    "Toggle PriorityTracker in Windows Startup (Task Manager -> Startup apps)",
+                )
+                .clicked()
+            {
+                state.pending_actions.push(UiAction::ToggleStartup);
+            }
+
             let palette_btn = egui::Button::new(
                 RichText::new("Ctrl+K")
                     .monospace()
@@ -749,6 +814,8 @@ fn command_palette(ui: &mut egui::Ui, state: &mut UiState) {
                 ("Switch Mode: Chill (freeze streaks)", "mode_chill"),
                 ("Switch Mode: Paused", "mode_paused"),
                 ("Start Background Tracker", "start_daemon"),
+                ("Stop Background Tracker", "stop_daemon"),
+                ("Toggle Start with Windows", "toggle_startup"),
                 ("Export Rollups CSV", "export_csv"),
                 ("Export Report Markdown", "export_md"),
             ];
@@ -784,6 +851,8 @@ fn command_palette(ui: &mut egui::Ui, state: &mut UiState) {
                             .pending_actions
                             .push(UiAction::SetMode(AppMode::Paused)),
                         "start_daemon" => state.pending_actions.push(UiAction::StartDaemon),
+                        "stop_daemon" => state.pending_actions.push(UiAction::StopDaemon),
+                        "toggle_startup" => state.pending_actions.push(UiAction::ToggleStartup),
                         "export_csv" => state.pending_actions.push(UiAction::ExportCsv),
                         "export_md" => state.pending_actions.push(UiAction::ExportMarkdown),
                         _ => {}

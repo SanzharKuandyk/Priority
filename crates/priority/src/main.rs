@@ -16,13 +16,60 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|arg| arg == "--status") {
+        attach_parent_console();
+        println!(
+            "priority | daemon_running={} | windows_startup={}",
+            daemon::startup::is_daemon_running(),
+            daemon::startup::is_windows_startup_enabled(),
+        );
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--stop-daemon") {
+        attach_parent_console();
+        match daemon::startup::signal_stop_daemon() {
+            Ok(true) => println!("Signaled Priority background tracker to stop."),
+            Ok(false) => println!("Priority background tracker is not running."),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--enable-startup") {
+        attach_parent_console();
+        match daemon::startup::enable_windows_startup() {
+            Ok(()) => println!("Registered PriorityTracker in Windows Startup."),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--disable-startup") {
+        attach_parent_console();
+        match daemon::startup::disable_windows_startup() {
+            Ok(()) => println!("Removed PriorityTracker from Windows Startup."),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.iter().any(|arg| arg == "--daemon") {
         daemon::run_daemon(db_override);
         return;
     }
 
     // Default launch: ensure the tiny headless tracker is running, then open the UI.
-    // Closing the UI exits only this process so background RAM stays ~2 MB.
+    // Closing the UI exits only this process so background RAM stays ~2.5 MB.
     let _ = daemon::spawn_background_daemon();
     if let Err(err) = ui::run(db_override) {
         eprintln!("priority UI failed: {err}");

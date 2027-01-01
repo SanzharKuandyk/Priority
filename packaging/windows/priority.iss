@@ -3,7 +3,7 @@
 ; and never modifies tracking data in %LOCALAPPDATA%\Priority.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef BinaryPath
@@ -35,6 +35,7 @@ SolidCompression=yes
 WizardStyle=modern
 OutputDir={#OutputDir}
 OutputBaseFilename=Priority-{#AppVersion}-windows-x64-setup
+SetupIconFile=..\..\assets\priority.ico
 LicenseFile=..\..\LICENSE
 UninstallDisplayIcon={app}\priority.exe
 UninstallDisplayName=Priority
