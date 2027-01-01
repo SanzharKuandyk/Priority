@@ -1,10 +1,11 @@
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::activity::{ActivityLayer, ActivitySpan, PresenceState};
-use crate::config::logical_day_index;
+use crate::config::{logical_day_bounds_ms, logical_day_index};
 use crate::focus::{FocusMode, FocusSession, FocusSessionId, FocusStatus};
 use crate::goal::{ControlLevel, Goal, GoalGroup, GoalId, GoalKind, Schedule};
 use crate::report::DailyRollup;
@@ -43,6 +44,7 @@ impl Store {
     }
 
     fn configure_and_migrate(&self) -> Result<(), StoreError> {
+        self.conn.busy_timeout(Duration::from_secs(2))?;
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -150,6 +152,37 @@ impl Store {
         Ok(GoalId(self.conn.last_insert_rowid()))
     }
 
+    pub fn update_goal(&self, goal: &Goal) -> Result<(), StoreError> {
+        self.conn.execute(
+            "
+            UPDATE goals
+            SET name = ?1, group_json = ?2, kind_json = ?3, target_mins = ?4,
+                min_streak_mins = ?5, schedule_json = ?6, control_json = ?7,
+                priority = ?8, archived = ?9
+            WHERE id = ?10
+            ",
+            params![
+                goal.name,
+                serde_json::to_string(&goal.group)?,
+                serde_json::to_string(&goal.kind)?,
+                goal.target_mins,
+                goal.min_streak_mins,
+                serde_json::to_string(&goal.schedule)?,
+                serde_json::to_string(&goal.control)?,
+                goal.priority,
+                i64::from(goal.archived),
+                goal.id.0,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_goal(&self, id: GoalId) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM goals WHERE id = ?1", params![id.0])?;
+        Ok(())
+    }
+
     pub fn list_goals(&self) -> Result<Vec<Goal>, StoreError> {
         let mut stmt = self.conn.prepare(
             "
@@ -213,6 +246,12 @@ impl Store {
             ],
         )?;
         Ok(RuleId(self.conn.last_insert_rowid()))
+    }
+
+    pub fn delete_rule(&self, id: RuleId) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM rules WHERE id = ?1", params![id.0])?;
+        Ok(())
     }
 
     pub fn list_rules(&self) -> Result<Vec<Rule>, StoreError> {
@@ -314,6 +353,87 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_spans_for_day(
+        &self,
+        day_index: i64,
+        tz_offset_secs: i64,
+        rollover_hour: u8,
+    ) -> Result<Vec<ActivitySpan>, StoreError> {
+        let (start_ms, end_ms) = logical_day_bounds_ms(day_index, tz_offset_secs, rollover_hour);
+        self.load_spans_between(start_ms, end_ms)
+    }
+
+    pub fn seed_starter_goals(&self) -> Result<(), StoreError> {
+        if !self.list_goals()?.is_empty() {
+            return Ok(());
+        }
+
+        let starters = [
+            (
+                Goal {
+                    id: GoalId(0),
+                    name: "Coding".to_owned(),
+                    group: GoalGroup::Build,
+                    kind: GoalKind::Target,
+                    target_mins: 120,
+                    min_streak_mins: Some(30),
+                    schedule: Schedule::default(),
+                    control: ControlLevel::Gentle,
+                    priority: 20,
+                    archived: false,
+                },
+                vec!["code.exe", "cursor.exe", "windowsterminal.exe"],
+            ),
+            (
+                Goal {
+                    id: GoalId(0),
+                    name: "Blender".to_owned(),
+                    group: GoalGroup::Build,
+                    kind: GoalKind::Target,
+                    target_mins: 60,
+                    min_streak_mins: Some(20),
+                    schedule: Schedule::default(),
+                    control: ControlLevel::Gentle,
+                    priority: 15,
+                    archived: false,
+                },
+                vec!["blender.exe"],
+            ),
+            (
+                Goal {
+                    id: GoalId(0),
+                    name: "Gaming".to_owned(),
+                    group: GoalGroup::Limit,
+                    kind: GoalKind::Cap,
+                    target_mins: 90,
+                    min_streak_mins: None,
+                    schedule: Schedule::default(),
+                    control: ControlLevel::Confirm,
+                    priority: 10,
+                    archived: false,
+                },
+                vec![],
+            ),
+        ];
+
+        for (goal, exes) in starters {
+            let goal_id = self.insert_goal(&goal)?;
+            for exe in exes {
+                self.insert_rule(&Rule {
+                    id: RuleId(0),
+                    goal_id,
+                    matcher: MatchExpr::ExeEquals {
+                        value: exe.to_owned(),
+                    },
+                    attribution: Attribution::Exclusive,
+                    priority: goal.priority,
+                })?;
+            }
+        }
+
         Ok(())
     }
 
@@ -624,5 +744,34 @@ mod tests {
             .expect("load session")
             .expect("session exists");
         assert_eq!(loaded.note, "Blocked base mesh");
+    }
+
+    #[test]
+    fn updates_and_deletes_goals_and_rules_and_seeds_once() {
+        let store = Store::open_in_memory().expect("open memory store");
+        store.seed_starter_goals().expect("seed once");
+        store.seed_starter_goals().expect("seed idempotent");
+
+        let mut goals = store.list_goals().expect("list goals");
+        assert_eq!(goals.len(), 3);
+
+        let mut coding = goals.remove(0);
+        coding.target_mins = 180;
+        store.update_goal(&coding).expect("update goal");
+        assert_eq!(
+            store.list_goals().expect("list updated")[0].target_mins,
+            180
+        );
+
+        let rules_before = store.list_rules().expect("list rules");
+        assert!(!rules_before.is_empty());
+        store.delete_rule(rules_before[0].id).expect("delete rule");
+        assert_eq!(
+            store.list_rules().expect("after delete").len(),
+            rules_before.len() - 1
+        );
+
+        store.delete_goal(coding.id).expect("delete goal");
+        assert_eq!(store.list_goals().expect("after goal delete").len(), 2);
     }
 }

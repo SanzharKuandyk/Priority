@@ -1,3 +1,4 @@
+use std::env;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,30 @@ pub enum ConfigError {
     AuxCheckIntervalOutOfRange(u64),
 }
 
+/// Resolves the default per-user Priority data directory (`%LOCALAPPDATA%\Priority` on Windows).
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("Priority");
+    }
+
+    if let Ok(home) = env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("priority");
+    }
+
+    PathBuf::from(".")
+}
+
+pub fn default_db_path() -> PathBuf {
+    default_data_dir().join("priority.db")
+}
+
+pub fn default_live_path() -> PathBuf {
+    default_data_dir().join("live.json")
+}
+
 /// Computes the logical day bucket (`YYYY-MM-DD` ordinal day index) for a UTC/local epoch ms
 /// after shifting back by `rollover_hour`.
 pub fn logical_day_index(timestamp_ms: i64, tz_offset_secs: i64, rollover_hour: u8) -> i64 {
@@ -84,6 +109,16 @@ pub fn logical_day_index(timestamp_ms: i64, tz_offset_secs: i64, rollover_hour: 
     let shifted =
         timestamp_ms + (tz_offset_secs * 1_000) - (i64::from(rollover_hour) * MS_PER_HOUR);
     shifted.div_euclid(MS_PER_DAY)
+}
+
+/// Returns the inclusive-start, exclusive-end UTC epoch millisecond bounds for a logical day.
+pub fn logical_day_bounds_ms(day_index: i64, tz_offset_secs: i64, rollover_hour: u8) -> (i64, i64) {
+    const MS_PER_HOUR: i64 = 3_600_000;
+    const MS_PER_DAY: i64 = 86_400_000;
+
+    let shift = (tz_offset_secs * 1_000) - (i64::from(rollover_hour) * MS_PER_HOUR);
+    let start_ms = day_index * MS_PER_DAY - shift;
+    (start_ms, start_ms + MS_PER_DAY)
 }
 
 #[cfg(test)]
@@ -116,5 +151,16 @@ mod tests {
 
         assert_eq!(logical_day_index(before_rollover, 0, 4), -1);
         assert_eq!(logical_day_index(at_rollover, 0, 4), 0);
+    }
+
+    #[test]
+    fn logical_day_bounds_round_trip_with_index() {
+        let tz = 5 * 3_600;
+        let (start, end) = logical_day_bounds_ms(20_000, tz, 4);
+        assert_eq!(end - start, 86_400_000);
+        assert_eq!(logical_day_index(start, tz, 4), 20_000);
+        assert_eq!(logical_day_index(end - 1, tz, 4), 20_000);
+        assert_eq!(logical_day_index(end, tz, 4), 20_001);
+        assert_eq!(logical_day_index(start - 1, tz, 4), 19_999);
     }
 }

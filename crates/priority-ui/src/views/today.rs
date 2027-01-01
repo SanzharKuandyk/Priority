@@ -2,36 +2,47 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Vec2};
 use priority_core::goal::{Goal, GoalKind, GoalProgress, GoalRuntimeState};
 use priority_core::report::format_duration;
 
-use crate::state::UiState;
+use crate::state::{UiAction, UiState};
 use crate::theme::Palette;
 
-pub fn show(ui: &mut egui::Ui, state: &UiState) {
+pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         active_card(ui, state);
         ui.add_space(20.0);
 
-        section_heading(ui, "DAILY GOALS");
-        ui.add_space(6.0);
-        for goal in state.goals.iter().filter(|g| g.kind != GoalKind::Cap) {
-            if let Some(progress) = state.progress.iter().find(|p| p.goal_id == goal.id) {
-                goal_row(ui, goal, progress);
-                ui.add_space(8.0);
+        if state.goals.is_empty() {
+            empty_goals_card(ui, state);
+        } else {
+            section_heading(ui, "DAILY GOALS");
+            ui.add_space(6.0);
+            for goal in state.goals.iter().filter(|g| g.kind != GoalKind::Cap) {
+                if let Some(progress) = state.progress.iter().find(|p| p.goal_id == goal.id) {
+                    goal_row(ui, goal, progress);
+                    ui.add_space(8.0);
+                }
+            }
+
+            let caps: Vec<&Goal> = state
+                .goals
+                .iter()
+                .filter(|g| g.kind == GoalKind::Cap)
+                .collect();
+            if !caps.is_empty() {
+                ui.add_space(14.0);
+                section_heading(ui, "LIMITS");
+                ui.add_space(6.0);
+                for goal in caps {
+                    if let Some(progress) = state.progress.iter().find(|p| p.goal_id == goal.id) {
+                        goal_row(ui, goal, progress);
+                        ui.add_space(8.0);
+                    }
+                }
             }
         }
 
-        ui.add_space(16.0);
-        section_heading(ui, "LIMITS");
-        ui.add_space(6.0);
-        for goal in state.goals.iter().filter(|g| g.kind == GoalKind::Cap) {
-            if let Some(progress) = state.progress.iter().find(|p| p.goal_id == goal.id) {
-                goal_row(ui, goal, progress);
-                ui.add_space(8.0);
-            }
-        }
-
-        if state.unassigned_count > 0 {
+        if !state.unassigned.is_empty() {
             ui.add_space(18.0);
-            review_banner(ui, state.unassigned_count, state.unassigned_mins);
+            unassigned_section(ui, state);
         }
     });
 }
@@ -42,33 +53,68 @@ fn active_card(ui: &mut egui::Ui, state: &UiState) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("● NOW TRACKING")
-                        .size(11.0)
-                        .color(Palette::ACCENT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Preview Data")
-                            .size(11.0)
-                            .color(Palette::MUTED),
-                    );
-                });
-            });
+            let (badge, headline, detail) = match state.live.as_ref() {
+                Some(live) => {
+                    let exe = live.active_exe.as_deref().unwrap_or("No active window");
+                    let title = live
+                        .active_title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or("Idle or untitled");
+                    (
+                        format!("● LIVE · {:?}", live.presence),
+                        exe.to_owned(),
+                        title.to_owned(),
+                    )
+                }
+                None => (
+                    "○ DAEMON OFFLINE".to_owned(),
+                    "Start priorityd to track live activity".to_owned(),
+                    format!("Watching {}", state.db_path.display()),
+                ),
+            };
+
+            ui.label(
+                RichText::new(badge)
+                    .size(11.0)
+                    .color(if state.live.is_some() {
+                        Palette::ACCENT
+                    } else {
+                        Palette::MUTED
+                    }),
+            );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!(
-                    "{}  ·  {}",
-                    state.active_label, state.active_detail
-                ))
-                .size(18.0)
-                .strong()
-                .color(Palette::TEXT),
+                RichText::new(headline)
+                    .size(18.0)
+                    .strong()
+                    .color(Palette::TEXT),
             );
-            if let Some(secondary) = &state.active_secondary {
-                ui.add_space(4.0);
-                ui.label(RichText::new(secondary).size(12.5).color(Palette::MUTED));
+            ui.add_space(4.0);
+            ui.label(RichText::new(detail).size(12.5).color(Palette::MUTED));
+        });
+}
+
+fn empty_goals_card(ui: &mut egui::Ui, state: &mut UiState) {
+    egui::Frame::new()
+        .fill(Palette::SURFACE)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("No goals yet")
+                    .size(16.0)
+                    .strong()
+                    .color(Palette::TEXT),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Add starter goals (Coding, Blender, Gaming) or create your own in the Goals tab.")
+                    .color(Palette::MUTED),
+            );
+            ui.add_space(10.0);
+            if ui.button("Add starter goals").clicked() {
+                state.pending_actions.push(UiAction::SeedStarterGoals);
             }
         });
 }
@@ -127,24 +173,48 @@ fn progress_bar(ui: &mut egui::Ui, ratio: f32, fill_color: egui::Color32) {
     }
 }
 
-fn review_banner(ui: &mut egui::Ui, count: usize, mins: u32) {
-    egui::Frame::new()
-        .fill(Palette::SURFACE)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{count} unassigned blocks ({mins}m)"))
-                        .color(Palette::MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+fn unassigned_section(ui: &mut egui::Ui, state: &mut UiState) {
+    section_heading(ui, "UNASSIGNED TODAY");
+    ui.add_space(6.0);
+
+    let goal_choices: Vec<(priority_core::goal::GoalId, String)> =
+        state.goals.iter().map(|g| (g.id, g.name.clone())).collect();
+
+    for bucket in state.unassigned.iter().take(6) {
+        egui::Frame::new()
+            .fill(Palette::SURFACE)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&bucket.exe).color(Palette::TEXT));
                     ui.label(
-                        RichText::new("Review queue arrives in Phase 2").color(Palette::MUTED),
+                        RichText::new(format_duration(bucket.total_ms))
+                            .monospace()
+                            .color(Palette::MUTED),
                     );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if goal_choices.is_empty() {
+                            return;
+                        }
+                        egui::ComboBox::from_id_salt(("assign", &bucket.exe))
+                            .selected_text("Assign…")
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &goal_choices {
+                                    if ui.selectable_label(false, name).clicked() {
+                                        state.pending_actions.push(UiAction::AssignExeToGoal {
+                                            exe: bucket.exe.clone(),
+                                            goal_id: *id,
+                                        });
+                                    }
+                                }
+                            });
+                    });
                 });
             });
-        });
+        ui.add_space(6.0);
+    }
 }
 
 fn state_color(state: GoalRuntimeState) -> egui::Color32 {
@@ -159,7 +229,7 @@ fn state_color(state: GoalRuntimeState) -> egui::Color32 {
     }
 }
 
-fn status_label(goal: &Goal, progress: &GoalProgress) -> String {
+fn status_label(_goal: &Goal, progress: &GoalProgress) -> String {
     match progress.state {
         GoalRuntimeState::Met => {
             if progress.streak_days > 0 {
@@ -169,12 +239,10 @@ fn status_label(goal: &Goal, progress: &GoalProgress) -> String {
             }
         }
         GoalRuntimeState::OverCap => format!("+{} over", format_duration(progress.overage_ms())),
-        GoalRuntimeState::NearCap => format!("{} left", format_duration(progress.remaining_ms())),
         GoalRuntimeState::Frozen => "Frozen".to_owned(),
         GoalRuntimeState::Snoozed => "Snoozed".to_owned(),
-        GoalRuntimeState::Active | GoalRuntimeState::Scheduled => match goal.kind {
-            GoalKind::Cap => format!("{} left", format_duration(progress.remaining_ms())),
-            _ => format!("{} left", format_duration(progress.remaining_ms())),
-        },
+        GoalRuntimeState::NearCap | GoalRuntimeState::Active | GoalRuntimeState::Scheduled => {
+            format!("{} left", format_duration(progress.remaining_ms()))
+        }
     }
 }

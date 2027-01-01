@@ -1,27 +1,40 @@
 use std::env;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use priority_core::config::Settings;
+use priority_core::config::{Settings, default_db_path, default_live_path};
 use priority_core::store::Store;
 
 mod collector;
+mod events;
 mod ipc;
+mod platform;
 mod tracker;
 
 use collector::{PlatformSignalSource, SignalSource};
-use ipc::LiveSnapshot;
-use tracker::Tracker;
+use events::{DaemonState, current_epoch_ms, run_event_loop};
+use platform::{SingleInstance, local_tz_offset_secs};
 
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let once = args.iter().any(|arg| arg == "--once");
+
     let settings = Settings::default();
     if let Err(err) = settings.validate() {
         eprintln!("invalid settings: {err}");
         std::process::exit(1);
     }
 
-    let db_path = settings.db_path.clone().unwrap_or_else(default_db_path);
+    let db_path = parse_db_arg(&args)
+        .or_else(|| settings.db_path.clone())
+        .unwrap_or_else(default_db_path);
+    let live_path = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("live.json"))
+        .unwrap_or_else(default_live_path);
+
     if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
         && let Err(err) = std::fs::create_dir_all(parent)
     {
         eprintln!(
@@ -30,6 +43,18 @@ fn main() {
         );
         std::process::exit(1);
     }
+
+    let _guard = if once {
+        None
+    } else {
+        match SingleInstance::acquire() {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    };
 
     let mut store = match Store::open(&db_path) {
         Ok(store) => store,
@@ -40,40 +65,39 @@ fn main() {
     };
 
     let source = PlatformSignalSource::new();
-    let now_ms = current_epoch_ms();
-    let snapshot = source.snapshot(now_ms);
-    let mut tracker = Tracker::new(settings.afk_threshold_ms());
-    tracker.ingest(&snapshot);
+    let tz_offset_secs = local_tz_offset_secs();
 
-    let live = LiveSnapshot::from_snapshot(&snapshot, settings.afk_threshold_ms());
-    let finished = tracker.finish_all(now_ms);
-    if !finished.is_empty()
-        && let Err(err) = store.insert_spans(&finished, 0, settings.day_rollover_hour)
-    {
-        eprintln!("failed to flush initial spans: {err}");
+    if once {
+        let now_ms = current_epoch_ms();
+        let snapshot = source.snapshot(now_ms);
+        let exe = snapshot
+            .primary
+            .as_ref()
+            .map(|w| w.exe.as_str())
+            .unwrap_or("none");
+        let presence = snapshot.presence_state(settings.afk_threshold_ms());
+        println!(
+            "priorityd --once | db={} | active={} | presence={presence:?} | tz_offset_secs={tz_offset_secs}",
+            db_path.display(),
+            exe,
+        );
+        return;
     }
 
     println!(
-        "priorityd ready | db={} | active={} | presence={:?}",
+        "priorityd running | db={} | live={} | flush={}s | aux={}ms",
         db_path.display(),
-        live.active_exe.as_deref().unwrap_or("none"),
-        live.presence,
+        live_path.display(),
+        settings.flush_interval_secs,
+        settings.aux_check_interval_ms,
     );
+
+    let mut daemon = DaemonState::new(&settings, &mut store, &source, &live_path, tz_offset_secs);
+    run_event_loop(&mut daemon, settings.aux_check_interval_ms);
+    println!("priorityd stopped cleanly.");
 }
 
-fn default_db_path() -> PathBuf {
-    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data)
-            .join("Priority")
-            .join("priority.db");
-    }
-
-    PathBuf::from("priority.db")
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+fn parse_db_arg(args: &[String]) -> Option<PathBuf> {
+    let idx = args.iter().position(|a| a == "--db")?;
+    args.get(idx + 1).map(PathBuf::from)
 }

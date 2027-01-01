@@ -1,0 +1,248 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use priority_core::activity::LiveSnapshot;
+use priority_core::config::Settings;
+use priority_core::store::Store;
+
+use crate::collector::SignalSource;
+use crate::ipc::write_live_snapshot;
+use crate::tracker::Tracker;
+
+pub struct DaemonState<'a, S: SignalSource> {
+    settings: &'a Settings,
+    store: &'a mut Store,
+    source: &'a S,
+    tracker: Tracker,
+    live_path: &'a Path,
+    tz_offset_secs: i64,
+    last_flush_ms: i64,
+    last_live: Option<LiveSnapshot>,
+}
+
+impl<'a, S: SignalSource> DaemonState<'a, S> {
+    pub fn new(
+        settings: &'a Settings,
+        store: &'a mut Store,
+        source: &'a S,
+        live_path: &'a Path,
+        tz_offset_secs: i64,
+    ) -> Self {
+        let now_ms = current_epoch_ms();
+        Self {
+            settings,
+            store,
+            source,
+            tracker: Tracker::new(settings.afk_threshold_ms()),
+            live_path,
+            tz_offset_secs,
+            last_flush_ms: now_ms,
+            last_live: None,
+        }
+    }
+
+    pub fn capture(&mut self, force_checkpoint: bool) {
+        let now_ms = current_epoch_ms();
+        let snapshot = self.source.snapshot(now_ms);
+        self.tracker.ingest(&snapshot);
+
+        let live = LiveSnapshot::from_snapshot(&snapshot, self.settings.afk_threshold_ms());
+        let state_changed = self.last_live.as_ref().is_none_or(|prev| {
+            prev.active_exe != live.active_exe
+                || prev.active_title != live.active_title
+                || prev.workspace != live.workspace
+                || prev.presence != live.presence
+        });
+
+        let flush_due =
+            (now_ms - self.last_flush_ms) >= (self.settings.flush_interval_secs as i64 * 1_000);
+
+        if force_checkpoint || flush_due {
+            let spans = self.tracker.checkpoint(now_ms);
+            self.flush_spans(&spans);
+            self.last_flush_ms = now_ms;
+        } else {
+            let completed = self.tracker.drain_finished();
+            self.flush_spans(&completed);
+        }
+
+        if state_changed || flush_due {
+            if let Err(err) = write_live_snapshot(self.live_path, &live) {
+                eprintln!("failed to write live snapshot: {err}");
+            }
+            self.last_live = Some(live);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        let now_ms = current_epoch_ms();
+        let spans = self.tracker.finish_all(now_ms);
+        self.flush_spans(&spans);
+        let _ = std::fs::remove_file(self.live_path);
+    }
+
+    fn flush_spans(&mut self, spans: &[priority_core::activity::ActivitySpan]) {
+        if spans.is_empty() {
+            return;
+        }
+
+        if let Err(err) =
+            self.store
+                .insert_spans(spans, self.tz_offset_secs, self.settings.day_rollover_hour)
+        {
+            eprintln!("failed to persist {} span(s): {err}", spans.len());
+        }
+    }
+}
+
+pub fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+pub fn run_event_loop<S: SignalSource>(daemon: &mut DaemonState<'_, S>, aux_interval_ms: u64) {
+    windows_loop::run(daemon, aux_interval_ms);
+}
+
+#[cfg(not(windows))]
+pub fn run_event_loop<S: SignalSource>(daemon: &mut DaemonState<'_, S>, _aux_interval_ms: u64) {
+    daemon.capture(true);
+    daemon.shutdown();
+}
+
+#[cfg(windows)]
+mod windows_loop {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
+        GetMessageW, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SetTimer, TranslateMessage,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER,
+    };
+
+    use crate::collector::SignalSource;
+    use crate::events::DaemonState;
+
+    const TIMER_ID: usize = 1;
+    const WM_APP_SIGNAL: u32 = WM_APP + 1;
+
+    static LOOP_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn run<S: SignalSource>(daemon: &mut DaemonState<'_, S>, aux_interval_ms: u64) {
+        let thread_id = unsafe { GetCurrentThreadId() };
+        LOOP_THREAD_ID.store(thread_id, Ordering::SeqCst);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+        }
+
+        // Capture immediately on startup so the active session starts right away.
+        daemon.capture(false);
+
+        let fg_hook = install_hook(EVENT_SYSTEM_FOREGROUND);
+        let title_hook = install_hook(EVENT_OBJECT_NAMECHANGE);
+        let timer =
+            unsafe { SetTimer(std::ptr::null_mut(), TIMER_ID, aux_interval_ms as u32, None) };
+
+        let mut msg = MSG::default();
+        while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            let status = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if status <= 0 {
+                break;
+            }
+
+            if msg.message == WM_TIMER || msg.message == WM_APP_SIGNAL {
+                daemon.capture(false);
+                continue;
+            }
+
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        if timer != 0 {
+            unsafe {
+                KillTimer(std::ptr::null_mut(), timer);
+            }
+        }
+        unhook(fg_hook);
+        unhook(title_hook);
+
+        daemon.shutdown();
+    }
+
+    fn install_hook(event: u32) -> HWINEVENTHOOK {
+        unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                std::ptr::null_mut(),
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        }
+    }
+
+    fn unhook(hook: HWINEVENTHOOK) {
+        if !hook.is_null() {
+            unsafe {
+                UnhookWinEvent(hook);
+            }
+        }
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) || hwnd.is_null() {
+            return;
+        }
+
+        if event == EVENT_OBJECT_NAMECHANGE {
+            if id_object != OBJID_WINDOW {
+                return;
+            }
+            let foreground = unsafe { GetForegroundWindow() };
+            if hwnd != foreground {
+                return;
+            }
+        }
+
+        let thread_id = LOOP_THREAD_ID.load(Ordering::Relaxed);
+        if thread_id != 0 {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_APP_SIGNAL, 0, 0);
+            }
+        }
+    }
+
+    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        let thread_id = LOOP_THREAD_ID.load(Ordering::SeqCst);
+        if thread_id != 0 {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+        }
+        1
+    }
+}

@@ -43,6 +43,22 @@ impl Tracker {
         }
     }
 
+    /// Emits all completed spans plus an elapsed slice of the active span up to `now_ms`,
+    /// advancing the active span's start so long sessions appear live without double-counting.
+    pub fn checkpoint(&mut self, now_ms: i64) -> Vec<ActivitySpan> {
+        if let Some(current) = self.active_primary.as_mut()
+            && now_ms > current.start_ms
+        {
+            let mut slice = current.clone();
+            slice.end_ms = now_ms;
+            self.pending.push(slice);
+            current.start_ms = now_ms;
+            current.end_ms = now_ms;
+        }
+
+        self.drain_finished()
+    }
+
     pub fn drain_finished(&mut self) -> Vec<ActivitySpan> {
         std::mem::take(&mut self.pending)
     }
@@ -84,8 +100,9 @@ fn span_from_snapshot(snapshot: &SignalSnapshot, presence: PresenceState) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use priority_core::activity::WindowInfo;
+
+    use super::*;
 
     fn snapshot(ts: i64, exe: &str, title: &str, idle_ms: u64) -> SignalSnapshot {
         SignalSnapshot {
@@ -116,5 +133,21 @@ mod tests {
         assert_eq!(done[0].duration_ms(), 20_000);
         assert_eq!(done[1].exe, "code.exe");
         assert_eq!(done[1].duration_ms(), 10_000);
+    }
+
+    #[test]
+    fn checkpoint_splits_long_active_span_without_double_counting() {
+        let mut tracker = Tracker::new(180_000);
+        tracker.ingest(&snapshot(0, "blender.exe", "scene.blend", 0));
+
+        let first = tracker.checkpoint(30_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].start_ms, 0);
+        assert_eq!(first[0].end_ms, 30_000);
+
+        let rest = tracker.finish_all(75_000);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].start_ms, 30_000);
+        assert_eq!(rest[0].end_ms, 75_000);
     }
 }

@@ -1,31 +1,16 @@
-use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::Path;
 
-use priority_core::activity::{PresenceState, SignalSnapshot};
+use priority_core::activity::LiveSnapshot;
 
-/// Compact readout published for the tray icon, Zebar widgets and `priority-ui`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveSnapshot {
-    pub timestamp_ms: i64,
-    pub active_exe: Option<String>,
-    pub active_title: Option<String>,
-    pub workspace: Option<String>,
-    pub presence: PresenceState,
-}
+/// Writes the live readout atomically via sibling temp file + rename so readers never see partial JSON.
+pub fn write_live_snapshot(path: &Path, snapshot: &LiveSnapshot) -> io::Result<()> {
+    let payload = serde_json::to_vec(snapshot)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
-impl LiveSnapshot {
-    pub fn from_snapshot(snapshot: &SignalSnapshot, afk_threshold_ms: u64) -> Self {
-        let presence = snapshot.presence_state(afk_threshold_ms);
-        let (active_exe, active_title) = match snapshot.primary.as_ref() {
-            Some(window) => (Some(window.exe.clone()), Some(window.title.clone())),
-            None => (None, None),
-        };
-
-        Self {
-            timestamp_ms: snapshot.timestamp_ms,
-            active_exe,
-            active_title,
-            workspace: snapshot.workspace.clone(),
-            presence,
-        }
-    }
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, payload)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
 }
