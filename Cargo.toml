@@ -1,8 +1,7 @@
 [workspace]
 members = [
     "crates/priority-core",
-    "crates/priorityd",
-    "crates/priority-ui",
+    "crates/priority",
 ]
 resolver = "3"
 

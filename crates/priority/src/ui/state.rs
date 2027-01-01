@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use priority_core::activity::{ActivitySpan, LiveSnapshot};
+use priority_core::activity::{ActivityLayer, ActivitySpan, LiveSnapshot};
 use priority_core::focus::{FocusMode, FocusSession};
 use priority_core::goal::{
     AppMode, ControlLevel, Goal, GoalGroup, GoalId, GoalKind, GoalProgress, Schedule,
@@ -55,9 +55,9 @@ impl FocusPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Stopwatch => "Stopwatch",
-            Self::Countdown25 => "25m Timer",
-            Self::Countdown45 => "45m Timer",
-            Self::Pomodoro25 => "Pomodoro 25/5",
+            Self::Countdown25 => "25m",
+            Self::Countdown45 => "45m",
+            Self::Pomodoro25 => "Pomodoro",
             Self::Flowtime => "Flowtime",
         }
     }
@@ -173,6 +173,7 @@ impl GoalDraft {
 /// Commands emitted by views so drawing stays free of SQLite and filesystem I/O.
 pub enum UiAction {
     RefreshNow,
+    StartDaemon,
     SetMode(AppMode),
     SetReportRange(ReportRange),
     SeedStarterGoals,
@@ -189,6 +190,10 @@ pub enum UiAction {
         exe: String,
         goal_id: GoalId,
     },
+    LogManualMins {
+        goal_id: GoalId,
+        mins: u32,
+    },
     StartFocus {
         goal_id: GoalId,
         mode: FocusMode,
@@ -197,6 +202,7 @@ pub enum UiAction {
     CancelFocus,
     ExportCsv,
     ExportMarkdown,
+    DismissStatus,
 }
 
 pub struct UiState {
@@ -222,8 +228,12 @@ pub struct UiState {
     pub focus_goal_id: Option<GoalId>,
     pub focus_preset: FocusPreset,
     pub focus_note: String,
+    pub expanded_goal: Option<GoalId>,
     pub recent_sessions: Vec<FocusSession>,
     pub timeline_zoom: f32,
+    pub timeline_filter: Option<ActivityLayer>,
+    pub palette_open: bool,
+    pub palette_query: String,
     pub selected_goal: Option<GoalId>,
     pub goal_draft: GoalDraft,
     pub new_rule_kind: MatcherKind,
@@ -258,8 +268,12 @@ impl UiState {
             focus_goal_id: None,
             focus_preset: FocusPreset::Countdown45,
             focus_note: String::new(),
+            expanded_goal: None,
             recent_sessions: Vec::new(),
             timeline_zoom: 1.0,
+            timeline_filter: None,
+            palette_open: false,
+            palette_query: String::new(),
             selected_goal: None,
             goal_draft: GoalDraft::blank(),
             new_rule_kind: MatcherKind::ExeEquals,
@@ -295,7 +309,7 @@ impl UiState {
         let synthetic = ActivitySpan {
             start_ms: live.timestamp_ms,
             end_ms: live.timestamp_ms,
-            layer: priority_core::activity::ActivityLayer::Primary,
+            layer: ActivityLayer::Primary,
             exe: exe.clone(),
             title: live.active_title.clone().unwrap_or_default(),
             workspace: live.workspace.clone(),

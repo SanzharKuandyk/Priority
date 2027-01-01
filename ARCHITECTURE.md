@@ -1,6 +1,6 @@
 # Architecture
 
-Priority is a Windows-first Rust workspace split into a tiny always-on collector daemon and an on-demand `egui` desktop UI. The critical boundary separates **data collection and domain rules** from **presentation**: closing the dashboard releases 100% of UI memory while tracking continues at single-digit MB RAM.
+Priority is a Windows-first Rust workspace that ships **one executable (`priority.exe`)** with dual runtime modes. Launching `priority.exe` opens the on-demand `egui` UI and ensures `priority.exe --daemon` is running in the background. Closing the dashboard exits the UI process and releases 100% of UI memory while the headless `--daemon` process continues tracking at ~2 MB private RAM (never loading `eframe` or OpenGL).
 
 ```mermaid
 flowchart LR
@@ -12,7 +12,7 @@ flowchart LR
         E["GlazeWM IPC (Optional)"]
     end
 
-    subgraph Daemon["priorityd (~2-6 MB RAM)"]
+    subgraph Daemon["priority.exe --daemon (~2 MB private RAM)"]
         F["Signal Fusion"]
         G["Rule & Goal Engine"]
         H["Interval Compactor"]
@@ -23,7 +23,7 @@ flowchart LR
     end
 
     subgraph Surfaces["On-Demand Surfaces"]
-        UI["priority-ui (egui, exits on close)"]
+        UI["priority.exe (egui UI, exits on close)"]
         Tray["Tray / Live Readout"]
         Zebar["Zebar Feed"]
     end
@@ -50,10 +50,10 @@ flowchart LR
 | `priority-core::focus` | Focus session modes (`Stopwatch`, `Countdown`, `Pomodoro`, `Flowtime`), session lifecycle, break suggestions and Focus Purity calculation. |
 | `priority-core::report` | Daily rollup structures, Goal vs. Actual summaries, Focus reports, peak-hour buckets and export payloads (CSV / JSON / Markdown). |
 | `priority-core::store` | Embedded SQLite (WAL mode) persistence with string interning for executables, titles and workspaces, plus indexed daily rollups. |
-| `priorityd::collector` | Platform signal collection behind a `SignalSource` trait. Windows implementation subscribes to Win32 focus/title events via `SetWinEventHook` and queries idle time via `GetLastInputInfo` (extended with WASAPI, Z-order/fullscreen and GlazeWM IPC in Phase 2). |
-| `priorityd::tracker` | Fuses incoming signals into compacted spans, applies smart media-aware AFK rules and flushes batches on threshold or shutdown. |
-| `priorityd::ipc` | Lightweight local state snapshot and command channel for `priority-ui`, tray indicators and optional Zebar widgets. |
-| `priority-ui` | On-demand `eframe`/`egui` dashboard (`Today`, `Timeline`, `Goals`, `Insights`) plus command palette. Zero I/O during frame construction; exits cleanly on window close. |
+| `priority::daemon::collector` | Platform signal collection behind a `SignalSource` trait (Win32 focus/title hooks, fullscreen detection, uncovered secondary windows, WASAPI audio sessions, optional GlazeWM IPC). |
+| `priority::daemon::tracker` | Fuses incoming signals into compacted multi-layer spans, applies smart media-aware AFK rules and checkpoints long sessions cleanly. |
+| `priority::daemon::ipc` | Atomic `live.json` state snapshot writer for `priority` UI, tray indicators and optional Zebar widgets. |
+| `priority::ui` | On-demand `eframe`/`egui` dashboard (`Today`, `Timeline`, `Goals`, `Insights`) plus `Ctrl+K` command palette. Zero I/O during frame construction; exits cleanly on window close. |
 
 ## Contracts
 
@@ -65,7 +65,7 @@ flowchart LR
 - **Compact local storage.** Strings (`exe`, `title`, `workspace`) are interned into lookup tables and repeated states coalesce into `(start_ms, end_ms)` spans. Daily rollups keep multi-month/year reports instant without scanning raw history.
 - **Historical honesty.** Goal targets are effective-dated / versioned so changing a daily target today never rewrites prior days' pass/fail history.
 - **Day-start rollover.** Rollups group activity by a configurable day-start hour (default `04:00` local) so late-night sessions belong to the logical working day.
-- **Process isolation & memory budget.** `priorityd` carries no UI or webview dependency. `priority-ui` opens on demand and terminates on close.
+- **Process isolation & memory budget.** One binary (`priority.exe`), two OS processes: `--daemon` never initializes UI/OpenGL/fonts, and the UI process terminates completely on close.
 - **Local-only privacy.** Zero telemetry, zero accounts, zero network calls. Ignore lists and title-stripping apply before spans are written to disk.
 
 ## Build Phases

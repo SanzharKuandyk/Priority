@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use priority_core::activity::SignalSnapshot;
 
-use crate::audio;
-use crate::glazewm;
+use crate::daemon::audio;
+use crate::daemon::glazewm;
 
 const GLAZEWM_POLL_INTERVAL: Duration = Duration::from_secs(3);
 

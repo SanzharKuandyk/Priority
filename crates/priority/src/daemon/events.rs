@@ -5,9 +5,9 @@ use priority_core::activity::LiveSnapshot;
 use priority_core::config::Settings;
 use priority_core::store::Store;
 
-use crate::collector::SignalSource;
-use crate::ipc::write_live_snapshot;
-use crate::tracker::Tracker;
+use crate::daemon::collector::SignalSource;
+use crate::daemon::ipc::write_live_snapshot;
+use crate::daemon::tracker::Tracker;
 
 pub struct DaemonState<'a, S: SignalSource> {
     settings: &'a Settings,
@@ -130,8 +130,8 @@ mod windows_loop {
         WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER,
     };
 
-    use crate::collector::SignalSource;
-    use crate::events::DaemonState;
+    use crate::daemon::collector::SignalSource;
+    use crate::daemon::events::DaemonState;
 
     const TIMER_ID: usize = 1;
     const WM_APP_SIGNAL: u32 = WM_APP + 1;

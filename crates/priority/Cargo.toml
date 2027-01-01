@@ -1,8 +1,12 @@
 [package]
-name = "priority-ui"
+name = "priority"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "priority"
+path = "src/main.rs"
 
 [dependencies]
 eframe.workspace = true

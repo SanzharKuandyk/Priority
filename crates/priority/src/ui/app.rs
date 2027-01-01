@@ -3,8 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, CornerRadius, Margin, RichText};
-use priority_core::activity::{ActivityLayer, LiveSnapshot, PresenceState};
+use eframe::egui::{self, CornerRadius, Key, Margin, Modifiers, RichText, Stroke};
+use priority_core::activity::{ActivityLayer, ActivitySpan, LiveSnapshot, PresenceState};
 use priority_core::config::{
     Settings, default_db_path, default_live_path, logical_day_bounds_ms, logical_day_index,
 };
@@ -21,9 +21,12 @@ use priority_core::rule::{
 };
 use priority_core::store::Store;
 
-use crate::state::{GoalDraft, Tab, UiAction, UiState};
-use crate::theme::{Palette, apply_theme};
-use crate::views;
+use crate::daemon;
+use crate::daemon::platform::local_tz_offset_secs;
+
+use super::state::{GoalDraft, Tab, UiAction, UiState};
+use super::theme::{Palette, apply_theme};
+use super::views;
 
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const FOCUS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -40,14 +43,22 @@ pub struct PriorityApp {
 }
 
 impl PriorityApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, db_override: Option<PathBuf>) -> Self {
         apply_theme(&cc.egui_ctx);
 
         let settings = Settings::default();
-        let db_path = settings.db_path.clone().unwrap_or_else(default_db_path);
-        let live_path = default_live_path();
+        let db_path = db_override
+            .or_else(|| settings.db_path.clone())
+            .unwrap_or_else(default_db_path);
+        let live_path = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("live.json"))
+            .unwrap_or_else(default_live_path);
         let tz_offset_secs = local_tz_offset_secs();
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             let _ = fs::create_dir_all(parent);
         }
 
@@ -207,6 +218,15 @@ impl PriorityApp {
         for action in actions {
             match action {
                 UiAction::RefreshNow => needs_refresh = true,
+                UiAction::DismissStatus => self.state.status_message = None,
+                UiAction::StartDaemon => match daemon::spawn_background_daemon() {
+                    Ok(()) => {
+                        self.state.status_message =
+                            Some("Tracker started in background.".to_owned());
+                        needs_refresh = true;
+                    }
+                    Err(err) => self.state.status_message = Some(err),
+                },
                 UiAction::SetMode(mode) => {
                     self.state.mode = mode;
                     self.recompute_progress();
@@ -335,6 +355,46 @@ impl PriorityApp {
                         }
                     }
                 }
+                UiAction::LogManualMins { goal_id, mins } => {
+                    let exe = self
+                        .state
+                        .rules
+                        .iter()
+                        .find_map(|r| match (&r.matcher, r.goal_id == goal_id) {
+                            (MatchExpr::ExeEquals { value }, true) => Some(value.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "manual".to_owned());
+                    let now_ms = current_epoch_ms();
+                    let duration_ms = i64::from(mins) * 60_000;
+                    let span = ActivitySpan {
+                        start_ms: now_ms - duration_ms,
+                        end_ms: now_ms,
+                        layer: ActivityLayer::Primary,
+                        exe,
+                        title: format!("Manual log (+{mins}m)"),
+                        workspace: None,
+                        presence: PresenceState::Active,
+                    };
+                    if let Some(store) = self.store.as_mut() {
+                        match store.insert_spans(
+                            &[span],
+                            self.tz_offset_secs,
+                            self.settings.day_rollover_hour,
+                        ) {
+                            Ok(()) => {
+                                self.state.status_message = Some(format!(
+                                    "Logged +{mins}m to {}.",
+                                    self.state.goal_name(goal_id)
+                                ));
+                                needs_refresh = true;
+                            }
+                            Err(err) => {
+                                self.state.status_message = Some(format!("Log failed: {err}"));
+                            }
+                        }
+                    }
+                }
                 UiAction::StartFocus { goal_id, mode } => {
                     if let Some(store) = self.store.as_ref() {
                         let session = FocusSession {
@@ -403,7 +463,7 @@ impl PriorityApp {
                 let worked_mins = (session.elapsed_ms(now_ms) / 60_000) as u32;
                 let suffix = match (status, session.mode) {
                     (FocusStatus::Completed, FocusMode::Flowtime) => {
-                        format!(" Take a {}m break.", flowtime_break_mins(worked_mins))
+                        format!(" Suggested break: {}m.", flowtime_break_mins(worked_mins))
                     }
                     (FocusStatus::Completed, _) => " Saved to Insights.".to_owned(),
                     _ => String::new(),
@@ -485,6 +545,15 @@ impl PriorityApp {
 
 impl eframe::App for PriorityApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|i| i.modifiers.matches_logically(Modifiers::COMMAND) && i.key_pressed(Key::K))
+        {
+            self.state.palette_open = !self.state.palette_open;
+            self.state.palette_query.clear();
+        }
+        if self.state.palette_open && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.state.palette_open = false;
+        }
+
         let interval = if self.state.running_focus.is_some() {
             FOCUS_REFRESH_INTERVAL
         } else {
@@ -500,7 +569,8 @@ impl eframe::App for PriorityApp {
             .frame(
                 egui::Frame::new()
                     .fill(Palette::BG)
-                    .inner_margin(Margin::symmetric(24, 14)),
+                    .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(24, 12)),
             )
             .show(ui, |ui| {
                 top_bar(ui, &mut self.state);
@@ -510,7 +580,7 @@ impl eframe::App for PriorityApp {
             .frame(
                 egui::Frame::new()
                     .fill(Palette::BG)
-                    .inner_margin(Margin::symmetric(24, 10)),
+                    .inner_margin(Margin::symmetric(24, 16)),
             )
             .show(ui, |ui| match self.state.active_tab {
                 Tab::Today => views::today::show(ui, &mut self.state),
@@ -519,44 +589,68 @@ impl eframe::App for PriorityApp {
                 Tab::Insights => views::insights::show(ui, &mut self.state),
             });
 
+        if self.state.palette_open {
+            command_palette(ui, &mut self.state);
+        }
+
         self.apply_actions();
     }
 }
 
 fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
     ui.horizontal(|ui| {
+        let dot_color = if state.running_focus.is_some() {
+            Palette::MET
+        } else if state.live.is_some() {
+            Palette::ACCENT
+        } else {
+            Palette::FAINT
+        };
+        ui.label(RichText::new("●").size(11.0).color(dot_color));
         ui.label(
             RichText::new("Priority")
                 .size(16.0)
                 .strong()
                 .color(Palette::TEXT),
         );
-        ui.add_space(20.0);
+        ui.add_space(18.0);
 
-        for (tab, label) in [
-            (Tab::Today, "Today"),
-            (Tab::Timeline, "Timeline"),
-            (Tab::Goals, "Goals"),
-            (Tab::Insights, "Insights"),
-        ] {
-            let selected = state.active_tab == tab;
-            let text_color = if selected {
-                Palette::TEXT
-            } else {
-                Palette::MUTED
-            };
-            let fill = if selected {
-                Palette::SURFACE_HOVER
-            } else {
-                egui::Color32::TRANSPARENT
-            };
-            let button = egui::Button::new(RichText::new(label).color(text_color))
-                .fill(fill)
-                .corner_radius(CornerRadius::same(6));
-            if ui.add(button).clicked() {
-                state.active_tab = tab;
-            }
-        }
+        egui::Frame::new()
+            .fill(Palette::SURFACE)
+            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in [
+                        (Tab::Today, "Today"),
+                        (Tab::Timeline, "Timeline"),
+                        (Tab::Goals, "Goals"),
+                        (Tab::Insights, "Insights"),
+                    ] {
+                        let selected = state.active_tab == tab;
+                        let text_color = if selected {
+                            Palette::TEXT
+                        } else {
+                            Palette::MUTED
+                        };
+                        let fill = if selected {
+                            Palette::SURFACE_HOVER
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let button =
+                            egui::Button::new(RichText::new(label).size(12.5).color(text_color))
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(6));
+                        if ui.add(button).clicked() {
+                            state.active_tab = tab;
+                        }
+                    }
+                });
+            });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut next_mode = state.mode;
@@ -576,8 +670,22 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 state.pending_actions.push(UiAction::SetMode(next_mode));
             }
 
+            let palette_btn = egui::Button::new(
+                RichText::new("Ctrl+K")
+                    .monospace()
+                    .size(11.0)
+                    .color(Palette::MUTED),
+            )
+            .fill(Palette::SURFACE)
+            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6));
+            if ui.add(palette_btn).clicked() {
+                state.palette_open = true;
+                state.palette_query.clear();
+            }
+
             if ui
-                .button(RichText::new("Refresh").color(Palette::MUTED))
+                .button(RichText::new("Refresh").size(12.0).color(Palette::MUTED))
                 .clicked()
             {
                 state.pending_actions.push(UiAction::RefreshNow);
@@ -585,16 +693,108 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
         });
     });
 
-    if let Some(msg) = state.status_message.as_deref() {
-        ui.add_space(4.0);
-        ui.label(RichText::new(msg).size(11.5).color(Palette::MUTED));
+    if let Some(msg) = state.status_message.clone() {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(Palette::SURFACE)
+            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(msg).size(11.5).color(Palette::MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            state.pending_actions.push(UiAction::DismissStatus);
+                        }
+                    });
+                });
+            });
     }
+}
+
+fn command_palette(ui: &mut egui::Ui, state: &mut UiState) {
+    let mut open = state.palette_open;
+    let mut close = false;
+    egui::Window::new("Command Palette")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+        .fixed_size([440.0, 0.0])
+        .open(&mut open)
+        .show(ui, |ui| {
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut state.palette_query)
+                    .hint_text("Type a command… (Tab, Mode, Focus, Export)")
+                    .desired_width(f32::INFINITY),
+            );
+            input.request_focus();
+            ui.add_space(6.0);
+
+            let q = state.palette_query.trim().to_lowercase();
+
+            let entries: Vec<(&str, &str)> = vec![
+                ("Go to Today", "tab_today"),
+                ("Go to Timeline", "tab_timeline"),
+                ("Go to Goals", "tab_goals"),
+                ("Go to Insights", "tab_insights"),
+                ("Create New Goal", "new_goal"),
+                ("Switch Mode → Normal", "mode_normal"),
+                ("Switch Mode → Focus", "mode_focus"),
+                ("Switch Mode → Chill (freeze streaks)", "mode_chill"),
+                ("Switch Mode → Paused", "mode_paused"),
+                ("Start Background Tracker", "start_daemon"),
+                ("Export Rollups CSV", "export_csv"),
+                ("Export Report Markdown", "export_md"),
+            ];
+
+            for (label, cmd) in entries {
+                if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                    continue;
+                }
+                let btn = egui::Button::new(RichText::new(label).color(Palette::TEXT))
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6));
+                if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                    match cmd {
+                        "tab_today" => state.active_tab = Tab::Today,
+                        "tab_timeline" => state.active_tab = Tab::Timeline,
+                        "tab_goals" => state.active_tab = Tab::Goals,
+                        "tab_insights" => state.active_tab = Tab::Insights,
+                        "new_goal" => {
+                            state.active_tab = Tab::Goals;
+                            state.start_new_goal();
+                        }
+                        "mode_normal" => state
+                            .pending_actions
+                            .push(UiAction::SetMode(AppMode::Normal)),
+                        "mode_focus" => state
+                            .pending_actions
+                            .push(UiAction::SetMode(AppMode::Focus)),
+                        "mode_chill" => state
+                            .pending_actions
+                            .push(UiAction::SetMode(AppMode::Chill)),
+                        "mode_paused" => state
+                            .pending_actions
+                            .push(UiAction::SetMode(AppMode::Paused)),
+                        "start_daemon" => state.pending_actions.push(UiAction::StartDaemon),
+                        "export_csv" => state.pending_actions.push(UiAction::ExportCsv),
+                        "export_md" => state.pending_actions.push(UiAction::ExportMarkdown),
+                        _ => {}
+                    }
+                    close = true;
+                }
+            }
+        });
+    state.palette_open = open && !close;
 }
 
 fn compute_all_streaks(
     goals: &[priority_core::goal::Goal],
     rules: &[Rule],
-    spans: &[priority_core::activity::ActivitySpan],
+    spans: &[ActivitySpan],
     today: i64,
     tz_offset_secs: i64,
     rollover_hour: u8,
@@ -639,10 +839,10 @@ fn compute_all_streaks(
 
 fn mode_label(mode: AppMode) -> &'static str {
     match mode {
-        AppMode::Normal => "Mode: Normal",
-        AppMode::Focus => "Mode: Focus",
-        AppMode::Chill => "Mode: Chill",
-        AppMode::Paused => "Mode: Paused",
+        AppMode::Normal => "Normal",
+        AppMode::Focus => "Focus",
+        AppMode::Chill => "Chill",
+        AppMode::Paused => "Paused",
     }
 }
 
@@ -656,27 +856,4 @@ fn current_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-#[cfg(windows)]
-fn local_tz_offset_secs() -> i64 {
-    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-
-    const TIME_ZONE_ID_STANDARD: u32 = 1;
-    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
-
-    let mut info = TIME_ZONE_INFORMATION::default();
-    let state = unsafe { GetTimeZoneInformation(&mut info) };
-    let bias_mins = match state {
-        TIME_ZONE_ID_DAYLIGHT => info.Bias + info.DaylightBias,
-        TIME_ZONE_ID_STANDARD => info.Bias + info.StandardBias,
-        _ => info.Bias,
-    };
-
-    -i64::from(bias_mins) * 60
-}
-
-#[cfg(not(windows))]
-fn local_tz_offset_secs() -> i64 {
-    0
 }

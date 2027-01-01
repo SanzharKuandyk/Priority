@@ -1,17 +1,15 @@
 # Priority
 
-Ultra-low-memory, local-first Windows desktop tracker, goal controller and focus timer written in Rust.
+Ultra-low-memory, local-first Windows desktop tracker, goal controller and focus timer shipped as **one single executable (`priority.exe`)**.
 
-- **Always-on daemon (`priorityd`)**: headless Win32 event-driven collector (`SetWinEventHook` + coarse idle/audio/workspace timer) capturing layered context (`Primary`, `Visible`, `Audio`, `State`), fullscreen detection, WASAPI active audio sessions, and optional GlazeWM IPC workspaces.
-- **Shared core (`priority-core`)**: pure domain model for layered activities, goals, rules, focus sessions, Focus Purity, streaks, peak-hour heatmaps, rollups, CSV/Markdown export and SQLite (WAL) storage.
-- **On-demand dashboard (`priority-ui`)**: clean `egui` interface that launches fast and exits completely on close.
+- **`priority.exe`** — launches the `egui` dashboard (no console window in release) and automatically starts the background tracker if it isn't already running. Closing the window releases 100% of UI memory while tracking continues silently.
+- **`priority.exe --daemon`** — runs only the headless Win32 event-driven collector (`SetWinEventHook` + coarse idle/audio/workspace timer) at ~2 MB private RAM and near-0% idle CPU.
+- **`priority.exe --once`** — prints a single live smart-signal snapshot (foreground exe, fullscreen flag, visible siblings, active WASAPI audio sessions, GlazeWM workspace, presence, timezone offset).
 
-## Features
+## Workspace
 
-- **Today**: live smart-signal readout (exe, title, workspace, fullscreen, visible siblings, active audio), interactive Focus Timer (`Stopwatch`, `25m/45m Timer`, `Pomodoro 25/5`, `Flowtime`) with live Focus Purity %, goal & limit progress bars with streaks, and one-click unassigned app assignment.
-- **Timeline**: zoomable 4-lane graphical timeline (`Primary`, `Visible`, `Audio`, `State`) with hover tooltips plus recent span list.
-- **Goals**: master-detail studio for goal CRUD (type, group, target, streak floor, weekday mask, control level, priority) and rule CRUD (`exe`, `title`, `workspace`, `audio`, `co-count`) with live 7-day match previews.
-- **Insights**: `Today` / `7 Days` / `30 Days` KPIs, Goal vs Actual chart, 7×24 peak-hours heatmap, top apps from SQLite rollups, focus session log with notes & purity %, and CSV / Markdown export.
+- **`crates/priority-core`** — pure domain model for layered activities, goals, rules, focus sessions, Focus Purity, streaks, peak-hour heatmaps, rollups, CSV/Markdown export and SQLite (WAL) storage.
+- **`crates/priority`** — single binary containing both `daemon` (Win32 hooks, WASAPI COM, GlazeWM IPC, compactor) and `ui` (`eframe`/`egui` dashboard + `Ctrl+K` command palette).
 
 ## Docs
 
@@ -19,17 +17,17 @@ Ultra-low-memory, local-first Windows desktop tracker, goal controller and focus
 - [ARCHITECTURE.md](ARCHITECTURE.md) — workspace ownership, contracts, signal pipeline and build phases.
 - [docs/CODE_TASTE.md](docs/CODE_TASTE.md) — Rust conventions, imports and checks.
 
-## Run
+## Build & Run
 
 ```powershell
-cargo run --release -p priorityd
-cargo run --release -p priority-ui
+cargo build --release
+.\target\release\priority.exe
 ```
 
-Single-snapshot diagnostic check:
+Diagnostic snapshot:
 
 ```powershell
-cargo run --release -p priorityd -- --once
+.\target\release\priority.exe --once
 ```
 
 ## Checks

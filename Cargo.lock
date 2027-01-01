@@ -1463,17 +1463,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "priority-core"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.28",
-]
-
-[[package]]
-name = "priority-ui"
+name = "priority"
 version = "0.1.0"
 dependencies = [
  "eframe",
@@ -1483,13 +1473,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "priorityd"
+name = "priority-core"
 version = "0.1.0"
 dependencies = [
- "priority-core",
+ "rusqlite",
  "serde",
  "serde_json",
- "windows-sys 0.60.2",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
