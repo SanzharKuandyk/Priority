@@ -549,6 +549,126 @@ impl Store {
         Ok(FocusSessionId(self.conn.last_insert_rowid()))
     }
 
+    pub fn update_focus_session(&self, session: &FocusSession) -> Result<(), StoreError> {
+        self.conn.execute(
+            "
+            UPDATE focus_sessions
+            SET status_json = ?1, ended_ms = ?2, note = ?3, aligned_ms = ?4, distraction_ms = ?5
+            WHERE id = ?6
+            ",
+            params![
+                serde_json::to_string(&session.status)?,
+                session.ended_ms,
+                session.note,
+                session.aligned_ms,
+                session.distraction_ms,
+                session.id.0,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_focus_sessions_between(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<FocusSession>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, goal_id, mode_json, status_json, started_ms, ended_ms,
+                   note, aligned_ms, distraction_ms
+            FROM focus_sessions
+            WHERE started_ms >= ?1 AND started_ms < ?2
+            ORDER BY started_ms DESC
+            ",
+        )?;
+
+        let rows = stmt.query_map(params![start_ms, end_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (sid, gid, mode_s, status_s, started_ms, ended_ms, note, aligned, distraction) =
+                row?;
+            let mode: FocusMode = serde_json::from_str(&mode_s)?;
+            let status: FocusStatus = serde_json::from_str(&status_s)?;
+            sessions.push(FocusSession {
+                id: FocusSessionId(sid),
+                goal_id: GoalId(gid),
+                mode,
+                status,
+                started_ms,
+                ended_ms,
+                note,
+                aligned_ms: aligned,
+                distraction_ms: distraction,
+            });
+        }
+        Ok(sessions)
+    }
+
+    pub fn load_running_focus_session(&self) -> Result<Option<FocusSession>, StoreError> {
+        let running_json = serde_json::to_string(&FocusStatus::Running)?;
+        let row = self
+            .conn
+            .query_row(
+                "
+                SELECT id, goal_id, mode_json, status_json, started_ms, ended_ms,
+                       note, aligned_ms, distraction_ms
+                FROM focus_sessions
+                WHERE status_json = ?1
+                ORDER BY started_ms DESC
+                LIMIT 1
+                ",
+                params![running_json],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((sid, gid, mode_s, status_s, started_ms, ended_ms, note, aligned, distraction)) =
+            row
+        else {
+            return Ok(None);
+        };
+
+        let mode: FocusMode = serde_json::from_str(&mode_s)?;
+        let status: FocusStatus = serde_json::from_str(&status_s)?;
+        Ok(Some(FocusSession {
+            id: FocusSessionId(sid),
+            goal_id: GoalId(gid),
+            mode,
+            status,
+            started_ms,
+            ended_ms,
+            note,
+            aligned_ms: aligned,
+            distraction_ms: distraction,
+        }))
+    }
+
     pub fn load_focus_session(
         &self,
         id: FocusSessionId,

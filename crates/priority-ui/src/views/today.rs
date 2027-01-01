@@ -1,13 +1,16 @@
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Vec2};
+use priority_core::focus::FocusMode;
 use priority_core::goal::{Goal, GoalKind, GoalProgress, GoalRuntimeState};
-use priority_core::report::format_duration;
+use priority_core::report::{format_duration, format_timer};
 
-use crate::state::{UiAction, UiState};
+use crate::state::{FocusPreset, UiAction, UiState};
 use crate::theme::Palette;
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         active_card(ui, state);
+        ui.add_space(12.0);
+        focus_card(ui, state);
         ui.add_space(20.0);
 
         if state.goals.is_empty() {
@@ -53,7 +56,7 @@ fn active_card(ui: &mut egui::Ui, state: &UiState) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            let (badge, headline, detail) = match state.live.as_ref() {
+            let (badge, headline, detail, extras) = match state.live.as_ref() {
                 Some(live) => {
                     let exe = live.active_exe.as_deref().unwrap_or("No active window");
                     let title = live
@@ -61,16 +64,31 @@ fn active_card(ui: &mut egui::Ui, state: &UiState) {
                         .as_deref()
                         .filter(|t| !t.is_empty())
                         .unwrap_or("Idle or untitled");
+                    let mut parts = Vec::new();
+                    if let Some(ws) = live.workspace.as_deref() {
+                        parts.push(format!("Workspace: {ws}"));
+                    }
+                    if live.is_fullscreen {
+                        parts.push("Fullscreen".to_owned());
+                    }
+                    if live.visible_count > 0 {
+                        parts.push(format!("{} visible", live.visible_count));
+                    }
+                    if !live.audio_exes.is_empty() {
+                        parts.push(format!("Audio: {}", live.audio_exes.join(", ")));
+                    }
                     (
                         format!("● LIVE · {:?}", live.presence),
                         exe.to_owned(),
                         title.to_owned(),
+                        (!parts.is_empty()).then(|| parts.join("  ·  ")),
                     )
                 }
                 None => (
                     "○ DAEMON OFFLINE".to_owned(),
                     "Start priorityd to track live activity".to_owned(),
                     format!("Watching {}", state.db_path.display()),
+                    None,
                 ),
             };
 
@@ -90,8 +108,133 @@ fn active_card(ui: &mut egui::Ui, state: &UiState) {
                     .strong()
                     .color(Palette::TEXT),
             );
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             ui.label(RichText::new(detail).size(12.5).color(Palette::MUTED));
+            if let Some(line) = extras {
+                ui.add_space(4.0);
+                ui.label(RichText::new(line).size(11.5).color(Palette::ACCENT));
+            }
+        });
+}
+
+fn focus_card(ui: &mut egui::Ui, state: &mut UiState) {
+    if state.goals.is_empty() {
+        return;
+    }
+
+    egui::Frame::new()
+        .fill(Palette::SURFACE)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(18, 14))
+        .show(ui, |ui| {
+            if let Some(session) = state.running_focus.as_ref() {
+                let goal_name = state.goal_name(session.goal_id).to_owned();
+                let elapsed = session.elapsed_ms(state.now_ms);
+                let timer_text = match session.mode {
+                    FocusMode::Countdown { target_mins } => {
+                        let target_ms = i64::from(target_mins) * 60_000;
+                        let rem = target_ms - elapsed;
+                        if rem >= 0 {
+                            format!("{} left", format_timer(rem))
+                        } else {
+                            format!("+{} over", format_timer(-rem))
+                        }
+                    }
+                    FocusMode::Pomodoro { work_mins, .. } => {
+                        let target_ms = i64::from(work_mins) * 60_000;
+                        format!("{} left", format_timer((target_ms - elapsed).max(0)))
+                    }
+                    FocusMode::Stopwatch | FocusMode::Flowtime => format_timer(elapsed),
+                };
+                let purity_pct = session.purity_ratio() * 100.0;
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("FOCUS · {goal_name}"))
+                            .size(12.0)
+                            .strong()
+                            .color(Palette::MET),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(timer_text)
+                            .monospace()
+                            .size(16.0)
+                            .strong()
+                            .color(Palette::TEXT),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Purity {purity_pct:.0}%"))
+                            .monospace()
+                            .size(12.0)
+                            .color(Palette::MUTED),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.focus_note)
+                            .hint_text("Optional 1-line session note…")
+                            .desired_width(340.0),
+                    );
+                    if ui.button("Complete").clicked() {
+                        state.pending_actions.push(UiAction::CompleteFocus);
+                    }
+                    if ui
+                        .button(RichText::new("Cancel").color(Palette::MUTED))
+                        .clicked()
+                    {
+                        state.pending_actions.push(UiAction::CancelFocus);
+                    }
+                });
+                return;
+            }
+
+            let goal_choices: Vec<_> = state.goals.iter().map(|g| (g.id, g.name.clone())).collect();
+            let selected_label = state
+                .focus_goal_id
+                .and_then(|id| goal_choices.iter().find(|(gid, _)| *gid == id))
+                .map(|(_, name)| name.as_str())
+                .unwrap_or("Pick goal");
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("FOCUS TIMER")
+                        .size(11.0)
+                        .strong()
+                        .color(Palette::MUTED),
+                );
+                ui.add_space(10.0);
+                egui::ComboBox::from_id_salt("focus_goal_pick")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &goal_choices {
+                            ui.selectable_value(&mut state.focus_goal_id, Some(*id), name);
+                        }
+                    });
+                egui::ComboBox::from_id_salt("focus_preset_pick")
+                    .selected_text(state.focus_preset.label())
+                    .show_ui(ui, |ui| {
+                        for preset in [
+                            FocusPreset::Stopwatch,
+                            FocusPreset::Countdown25,
+                            FocusPreset::Countdown45,
+                            FocusPreset::Pomodoro25,
+                            FocusPreset::Flowtime,
+                        ] {
+                            ui.selectable_value(&mut state.focus_preset, preset, preset.label());
+                        }
+                    });
+                if let Some(goal_id) = state.focus_goal_id
+                    && ui.button("Start Focus").clicked()
+                {
+                    state.pending_actions.push(UiAction::StartFocus {
+                        goal_id,
+                        mode: state.focus_preset.to_mode(),
+                    });
+                }
+            });
         });
 }
 
@@ -109,8 +252,10 @@ fn empty_goals_card(ui: &mut egui::Ui, state: &mut UiState) {
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Add starter goals (Coding, Blender, Gaming) or create your own in the Goals tab.")
-                    .color(Palette::MUTED),
+                RichText::new(
+                    "Add starter goals (Coding, Blender, Gaming) or create your own in the Goals tab.",
+                )
+                .color(Palette::MUTED),
             );
             ui.add_space(10.0);
             if ui.button("Add starter goals").clicked() {
@@ -233,7 +378,7 @@ fn status_label(_goal: &Goal, progress: &GoalProgress) -> String {
     match progress.state {
         GoalRuntimeState::Met => {
             if progress.streak_days > 0 {
-                format!("Met · {}d", progress.streak_days)
+                format!("Met · {}d streak", progress.streak_days)
             } else {
                 "Met".to_owned()
             }
@@ -242,7 +387,15 @@ fn status_label(_goal: &Goal, progress: &GoalProgress) -> String {
         GoalRuntimeState::Frozen => "Frozen".to_owned(),
         GoalRuntimeState::Snoozed => "Snoozed".to_owned(),
         GoalRuntimeState::NearCap | GoalRuntimeState::Active | GoalRuntimeState::Scheduled => {
-            format!("{} left", format_duration(progress.remaining_ms()))
+            if progress.streak_days > 0 {
+                format!(
+                    "{} left · {}d",
+                    format_duration(progress.remaining_ms()),
+                    progress.streak_days
+                )
+            } else {
+                format!("{} left", format_duration(progress.remaining_ms()))
+            }
         }
     }
 }

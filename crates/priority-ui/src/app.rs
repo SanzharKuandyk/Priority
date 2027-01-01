@@ -1,14 +1,23 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, CornerRadius, Margin, RichText};
-use priority_core::activity::LiveSnapshot;
-use priority_core::config::{Settings, default_db_path, default_live_path, logical_day_index};
-use priority_core::goal::{AppMode, GoalProgress};
-use priority_core::report::{PeriodSummary, export_markdown, export_rollups_csv};
+use priority_core::activity::{ActivityLayer, LiveSnapshot, PresenceState};
+use priority_core::config::{
+    Settings, default_db_path, default_live_path, logical_day_bounds_ms, logical_day_index,
+};
+use priority_core::focus::{
+    FocusMode, FocusSession, FocusSessionId, FocusStatus, compute_session_purity,
+    flowtime_break_mins,
+};
+use priority_core::goal::{AppMode, GoalKind, GoalProgress, GoalRuntimeState};
+use priority_core::report::{
+    PeriodSummary, compute_streak_days, export_markdown, export_rollups_csv,
+};
 use priority_core::rule::{
-    Attribution, MatchExpr, Rule, RuleId, goal_durations_ms, unassigned_buckets,
+    Attribution, MatchExpr, Rule, RuleId, goal_durations_ms, resolve_goals, unassigned_buckets,
 };
 use priority_core::store::Store;
 
@@ -16,8 +25,10 @@ use crate::state::{GoalDraft, Tab, UiAction, UiState};
 use crate::theme::{Palette, apply_theme};
 use crate::views;
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const FOCUS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
+const THIRTY_DAYS_MS: i64 = 30 * 86_400_000;
 
 pub struct PriorityApp {
     settings: Settings,
@@ -35,11 +46,12 @@ impl PriorityApp {
         let settings = Settings::default();
         let db_path = settings.db_path.clone().unwrap_or_else(default_db_path);
         let live_path = default_live_path();
+        let tz_offset_secs = local_tz_offset_secs();
         if let Some(parent) = db_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
 
-        let mut state = UiState::empty(db_path.clone());
+        let mut state = UiState::empty(db_path.clone(), settings.day_rollover_hour, tz_offset_secs);
         let store = match Store::open(&db_path) {
             Ok(store) => Some(store),
             Err(err) => {
@@ -52,8 +64,8 @@ impl PriorityApp {
             settings,
             store,
             live_path,
-            tz_offset_secs: local_tz_offset_secs(),
-            last_refresh: Instant::now() - REFRESH_INTERVAL,
+            tz_offset_secs,
+            last_refresh: Instant::now() - IDLE_REFRESH_INTERVAL,
             state,
         };
         app.refresh_snapshot();
@@ -70,6 +82,10 @@ impl PriorityApp {
 
         let now_ms = current_epoch_ms();
         let today = logical_day_index(now_ms, self.tz_offset_secs, self.settings.day_rollover_hour);
+        let (day_start_ms, _) =
+            logical_day_bounds_ms(today, self.tz_offset_secs, self.settings.day_rollover_hour);
+        self.state.now_ms = now_ms;
+        self.state.day_start_ms = day_start_ms;
 
         let goals = match store.list_goals() {
             Ok(goals) => goals,
@@ -85,20 +101,68 @@ impl PriorityApp {
                 return;
             }
         };
+
         let today_spans = store
             .load_spans_for_day(today, self.tz_offset_secs, self.settings.day_rollover_hour)
             .unwrap_or_default();
         let recent_spans = store
             .load_spans_between(now_ms - SEVEN_DAYS_MS, now_ms + 60_000)
             .unwrap_or_default();
-        let today_rollups = store.load_rollups(today, today).unwrap_or_default();
 
+        let range_days = self.state.report_range.days();
+        let start_day = today - (range_days - 1);
+        let (range_start_ms, _) = logical_day_bounds_ms(
+            start_day,
+            self.tz_offset_secs,
+            self.settings.day_rollover_hour,
+        );
+        let range_spans = store
+            .load_spans_between(range_start_ms, now_ms + 60_000)
+            .unwrap_or_default();
+        let range_rollups = store.load_rollups(start_day, today).unwrap_or_default();
+        let streak_spans = store
+            .load_spans_between(now_ms - THIRTY_DAYS_MS, now_ms + 60_000)
+            .unwrap_or_default();
+
+        let mut running_focus = store.load_running_focus_session().unwrap_or(None);
+        if let Some(session) = running_focus.as_mut() {
+            let (aligned, distraction) = compute_session_purity(
+                session.goal_id,
+                session.started_ms,
+                now_ms,
+                &recent_spans,
+                &rules,
+            );
+            session.aligned_ms = aligned;
+            session.distraction_ms = distraction;
+        }
+        let recent_sessions = store
+            .list_focus_sessions_between(range_start_ms, now_ms + 60_000)
+            .unwrap_or_default();
+
+        self.state.goal_streaks = compute_all_streaks(
+            &goals,
+            &rules,
+            &streak_spans,
+            today,
+            self.tz_offset_secs,
+            self.settings.day_rollover_hour,
+        );
         self.state.goals = goals;
         self.state.rules = rules;
         self.state.unassigned = unassigned_buckets(&today_spans, &self.state.rules);
         self.state.today_spans = today_spans;
         self.state.recent_spans = recent_spans;
-        self.state.today_rollups = today_rollups;
+        self.state.range_spans = range_spans;
+        self.state.range_rollups = range_rollups;
+        self.state.running_focus = running_focus;
+        self.state.recent_sessions = recent_sessions;
+
+        if self.state.focus_goal_id.is_none()
+            && let Some(first) = self.state.goals.iter().find(|g| g.kind != GoalKind::Cap)
+        {
+            self.state.focus_goal_id = Some(first.id);
+        }
 
         if self.state.selected_goal.is_none()
             && self.state.goal_draft.name.is_empty()
@@ -116,7 +180,8 @@ impl PriorityApp {
     }
 
     fn recompute_progress(&mut self) {
-        let totals = goal_durations_ms(&self.state.today_spans, &self.state.rules, None);
+        let pinned = self.state.running_focus.as_ref().map(|s| s.goal_id);
+        let totals = goal_durations_ms(&self.state.today_spans, &self.state.rules, pinned);
         let active_ids = self.state.active_goal_ids();
 
         self.state.progress = self
@@ -125,8 +190,9 @@ impl PriorityApp {
             .iter()
             .map(|goal| {
                 let tracked_ms = totals.get(&goal.id).copied().unwrap_or(0);
-                let is_active = active_ids.contains(&goal.id);
-                GoalProgress::evaluate(goal, tracked_ms, 0, is_active, self.state.mode)
+                let streak = self.state.goal_streaks.get(&goal.id).copied().unwrap_or(0);
+                let is_active = pinned == Some(goal.id) || active_ids.contains(&goal.id);
+                GoalProgress::evaluate(goal, tracked_ms, streak, is_active, self.state.mode)
             })
             .collect();
     }
@@ -144,6 +210,10 @@ impl PriorityApp {
                 UiAction::SetMode(mode) => {
                     self.state.mode = mode;
                     self.recompute_progress();
+                }
+                UiAction::SetReportRange(range) => {
+                    self.state.report_range = range;
+                    needs_refresh = true;
                 }
                 UiAction::SeedStarterGoals => {
                     if let Some(store) = self.store.as_ref() {
@@ -265,6 +335,34 @@ impl PriorityApp {
                         }
                     }
                 }
+                UiAction::StartFocus { goal_id, mode } => {
+                    if let Some(store) = self.store.as_ref() {
+                        let session = FocusSession {
+                            id: FocusSessionId(0),
+                            goal_id,
+                            mode,
+                            status: FocusStatus::Running,
+                            started_ms: current_epoch_ms(),
+                            ended_ms: None,
+                            note: String::new(),
+                            aligned_ms: 0,
+                            distraction_ms: 0,
+                        };
+                        match store.insert_focus_session(&session) {
+                            Ok(_) => {
+                                self.state.focus_note.clear();
+                                self.state.status_message =
+                                    Some("Focus session started.".to_owned());
+                                needs_refresh = true;
+                            }
+                            Err(err) => {
+                                self.state.status_message = Some(format!("Focus failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::CompleteFocus => self.finish_focus(FocusStatus::Completed),
+                UiAction::CancelFocus => self.finish_focus(FocusStatus::Cancelled),
                 UiAction::ExportCsv => self.export_csv(),
                 UiAction::ExportMarkdown => self.export_markdown(),
             }
@@ -280,12 +378,58 @@ impl PriorityApp {
         }
     }
 
+    fn finish_focus(&mut self, status: FocusStatus) {
+        let Some(mut session) = self.state.running_focus.take() else {
+            return;
+        };
+        let now_ms = current_epoch_ms();
+        let (aligned, distraction) = compute_session_purity(
+            session.goal_id,
+            session.started_ms,
+            now_ms,
+            &self.state.recent_spans,
+            &self.state.rules,
+        );
+        session.status = status;
+        session.ended_ms = Some(now_ms);
+        session.note = self.state.focus_note.trim().to_owned();
+        session.aligned_ms = aligned;
+        session.distraction_ms = distraction;
+
+        if let Some(store) = self.store.as_ref() {
+            if let Err(err) = store.update_focus_session(&session) {
+                self.state.status_message = Some(format!("Failed to save session: {err}"));
+            } else {
+                let worked_mins = (session.elapsed_ms(now_ms) / 60_000) as u32;
+                let suffix = match (status, session.mode) {
+                    (FocusStatus::Completed, FocusMode::Flowtime) => {
+                        format!(" Take a {}m break.", flowtime_break_mins(worked_mins))
+                    }
+                    (FocusStatus::Completed, _) => " Saved to Insights.".to_owned(),
+                    _ => String::new(),
+                };
+                self.state.status_message = Some(format!(
+                    "Session {} ({:.0}% purity).{suffix}",
+                    if status == FocusStatus::Completed {
+                        "completed"
+                    } else {
+                        "cancelled"
+                    },
+                    session.purity_ratio() * 100.0,
+                ));
+            }
+        }
+
+        self.state.focus_note.clear();
+        self.refresh_snapshot();
+    }
+
     fn export_csv(&mut self) {
         let Some(dir) = self.state.db_path.parent() else {
             return;
         };
-        let path = dir.join("priority-rollups-today.csv");
-        let csv = export_rollups_csv(&self.state.today_rollups);
+        let path = dir.join("priority-rollups.csv");
+        let csv = export_rollups_csv(&self.state.range_rollups);
         match fs::write(&path, csv) {
             Ok(()) => self.state.status_message = Some(format!("Exported {}", path.display())),
             Err(err) => self.state.status_message = Some(format!("Export failed: {err}")),
@@ -296,23 +440,42 @@ impl PriorityApp {
         let Some(dir) = self.state.db_path.parent() else {
             return;
         };
-        let total_ms: i64 = self.state.today_rollups.iter().map(|r| r.total_ms).sum();
+        let total_ms: i64 = self.state.range_rollups.iter().map(|r| r.total_ms).sum();
+        let completed: Vec<&FocusSession> = self
+            .state
+            .recent_sessions
+            .iter()
+            .filter(|s| s.status == FocusStatus::Completed)
+            .collect();
+        let avg_purity = if completed.is_empty() {
+            100.0
+        } else {
+            completed
+                .iter()
+                .map(|s| s.purity_ratio() * 100.0)
+                .sum::<f32>()
+                / completed.len() as f32
+        };
+        let deep_blocks = completed
+            .iter()
+            .filter(|s| s.elapsed_ms(self.state.now_ms) >= 45 * 60_000)
+            .count() as u32;
         let goals_met = self
             .state
             .progress
             .iter()
-            .filter(|p| p.state == priority_core::goal::GoalRuntimeState::Met)
+            .filter(|p| p.state == GoalRuntimeState::Met)
             .count() as u32;
         let summary = PeriodSummary {
-            label: "Today".to_owned(),
+            label: self.state.report_range.label().to_owned(),
             total_tracked_ms: total_ms,
-            focus_sessions: 0,
-            avg_purity_pct: 100.0,
-            deep_blocks_45m: 0,
+            focus_sessions: completed.len() as u32,
+            avg_purity_pct: avg_purity,
+            deep_blocks_45m: deep_blocks,
             goals_met,
             goals_scheduled: self.state.goals.len() as u32,
         };
-        let path = dir.join("priority-report-today.md");
+        let path = dir.join("priority-report.md");
         match fs::write(&path, export_markdown(&summary)) {
             Ok(()) => self.state.status_message = Some(format!("Exported {}", path.display())),
             Err(err) => self.state.status_message = Some(format!("Export failed: {err}")),
@@ -322,10 +485,16 @@ impl PriorityApp {
 
 impl eframe::App for PriorityApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.last_refresh.elapsed() >= REFRESH_INTERVAL {
+        let interval = if self.state.running_focus.is_some() {
+            FOCUS_REFRESH_INTERVAL
+        } else {
+            IDLE_REFRESH_INTERVAL
+        };
+        if self.last_refresh.elapsed() >= interval {
             self.refresh_snapshot();
         }
-        ui.request_repaint_after(REFRESH_INTERVAL);
+        self.state.now_ms = current_epoch_ms();
+        ui.request_repaint_after(interval);
 
         egui::Panel::top("top_bar")
             .frame(
@@ -345,7 +514,7 @@ impl eframe::App for PriorityApp {
             )
             .show(ui, |ui| match self.state.active_tab {
                 Tab::Today => views::today::show(ui, &mut self.state),
-                Tab::Timeline => views::timeline::show(ui, &self.state),
+                Tab::Timeline => views::timeline::show(ui, &mut self.state),
                 Tab::Goals => views::goals::show(ui, &mut self.state),
                 Tab::Insights => views::insights::show(ui, &mut self.state),
             });
@@ -420,6 +589,52 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
         ui.add_space(4.0);
         ui.label(RichText::new(msg).size(11.5).color(Palette::MUTED));
     }
+}
+
+fn compute_all_streaks(
+    goals: &[priority_core::goal::Goal],
+    rules: &[Rule],
+    spans: &[priority_core::activity::ActivitySpan],
+    today: i64,
+    tz_offset_secs: i64,
+    rollover_hour: u8,
+) -> BTreeMap<priority_core::goal::GoalId, u32> {
+    let mut per_goal_days: BTreeMap<priority_core::goal::GoalId, BTreeMap<i64, i64>> =
+        BTreeMap::new();
+
+    for span in spans {
+        if span.layer == ActivityLayer::State || span.presence == PresenceState::Idle {
+            continue;
+        }
+        let duration = span.duration_ms();
+        if duration <= 0 {
+            continue;
+        }
+        let day = logical_day_index(span.start_ms, tz_offset_secs, rollover_hour);
+        for goal_id in resolve_goals(span, rules, None) {
+            *per_goal_days
+                .entry(goal_id)
+                .or_default()
+                .entry(day)
+                .or_insert(0) += duration;
+        }
+    }
+
+    let mut streaks = BTreeMap::new();
+    for goal in goals {
+        if goal.kind == GoalKind::Cap {
+            continue;
+        }
+        let threshold_mins = goal.min_streak_mins.unwrap_or(goal.target_mins);
+        let threshold_ms = i64::from(threshold_mins) * 60_000;
+        let streak = per_goal_days
+            .get(&goal.id)
+            .map(|days| compute_streak_days(days, today, threshold_ms))
+            .unwrap_or(0);
+        streaks.insert(goal.id, streak);
+    }
+
+    streaks
 }
 
 fn mode_label(mode: AppMode) -> &'static str {

@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use priority_core::config::{Settings, default_db_path, default_live_path};
 use priority_core::store::Store;
 
+mod audio;
 mod collector;
 mod events;
+mod glazewm;
 mod ipc;
 mod platform;
 mod tracker;
@@ -75,11 +77,17 @@ fn main() {
             .as_ref()
             .map(|w| w.exe.as_str())
             .unwrap_or("none");
+        let fullscreen = snapshot.primary.as_ref().is_some_and(|w| w.is_fullscreen);
         let presence = snapshot.presence_state(settings.afk_threshold_ms());
+        let audio_exes: Vec<&str> = snapshot.audio.iter().map(|a| a.exe.as_str()).collect();
         println!(
-            "priorityd --once | db={} | active={} | presence={presence:?} | tz_offset_secs={tz_offset_secs}",
+            "priorityd --once | db={} | active={} | fullscreen={} | visible={} | audio=[{}] | workspace={} | presence={presence:?} | tz_offset_secs={tz_offset_secs}",
             db_path.display(),
             exe,
+            fullscreen,
+            snapshot.visible.len(),
+            audio_exes.join(","),
+            snapshot.workspace.as_deref().unwrap_or("none"),
         );
         return;
     }

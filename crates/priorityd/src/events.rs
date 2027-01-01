@@ -51,6 +51,9 @@ impl<'a, S: SignalSource> DaemonState<'a, S> {
             prev.active_exe != live.active_exe
                 || prev.active_title != live.active_title
                 || prev.workspace != live.workspace
+                || prev.is_fullscreen != live.is_fullscreen
+                || prev.visible_count != live.visible_count
+                || prev.audio_exes != live.audio_exes
                 || prev.presence != live.presence
         });
 

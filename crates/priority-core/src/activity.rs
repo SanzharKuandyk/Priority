@@ -129,22 +129,36 @@ pub struct LiveSnapshot {
     pub active_exe: Option<String>,
     pub active_title: Option<String>,
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub is_fullscreen: bool,
+    #[serde(default)]
+    pub visible_count: usize,
+    #[serde(default)]
+    pub audio_exes: Vec<String>,
     pub presence: PresenceState,
 }
 
 impl LiveSnapshot {
     pub fn from_snapshot(snapshot: &SignalSnapshot, afk_threshold_ms: u64) -> Self {
         let presence = snapshot.presence_state(afk_threshold_ms);
-        let (active_exe, active_title) = match snapshot.primary.as_ref() {
-            Some(window) => (Some(window.exe.clone()), Some(window.title.clone())),
-            None => (None, None),
+        let (active_exe, active_title, is_fullscreen) = match snapshot.primary.as_ref() {
+            Some(window) => (
+                Some(window.exe.clone()),
+                Some(window.title.clone()),
+                window.is_fullscreen,
+            ),
+            None => (None, None, false),
         };
+        let audio_exes = snapshot.audio.iter().map(|a| a.exe.clone()).collect();
 
         Self {
             timestamp_ms: snapshot.timestamp_ms,
             active_exe,
             active_title,
             workspace: snapshot.workspace.clone(),
+            is_fullscreen,
+            visible_count: snapshot.visible.len(),
+            audio_exes,
             presence,
         }
     }

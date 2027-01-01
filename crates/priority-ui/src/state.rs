@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use priority_core::activity::{ActivitySpan, LiveSnapshot};
+use priority_core::focus::{FocusMode, FocusSession};
 use priority_core::goal::{
     AppMode, ControlLevel, Goal, GoalGroup, GoalId, GoalKind, GoalProgress, Schedule,
 };
@@ -13,6 +15,65 @@ pub enum Tab {
     Timeline,
     Goals,
     Insights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportRange {
+    Today,
+    Week,
+    Month,
+}
+
+impl ReportRange {
+    pub fn days(self) -> i64 {
+        match self {
+            Self::Today => 1,
+            Self::Week => 7,
+            Self::Month => 30,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Week => "7 Days",
+            Self::Month => "30 Days",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPreset {
+    Stopwatch,
+    Countdown25,
+    Countdown45,
+    Pomodoro25,
+    Flowtime,
+}
+
+impl FocusPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stopwatch => "Stopwatch",
+            Self::Countdown25 => "25m Timer",
+            Self::Countdown45 => "45m Timer",
+            Self::Pomodoro25 => "Pomodoro 25/5",
+            Self::Flowtime => "Flowtime",
+        }
+    }
+
+    pub fn to_mode(self) -> FocusMode {
+        match self {
+            Self::Stopwatch => FocusMode::Stopwatch,
+            Self::Countdown25 => FocusMode::Countdown { target_mins: 25 },
+            Self::Countdown45 => FocusMode::Countdown { target_mins: 45 },
+            Self::Pomodoro25 => FocusMode::Pomodoro {
+                work_mins: 25,
+                break_mins: 5,
+            },
+            Self::Flowtime => FocusMode::Flowtime,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +174,7 @@ impl GoalDraft {
 pub enum UiAction {
     RefreshNow,
     SetMode(AppMode),
+    SetReportRange(ReportRange),
     SeedStarterGoals,
     SaveGoal(GoalDraft),
     DeleteGoal(GoalId),
@@ -127,6 +189,12 @@ pub enum UiAction {
         exe: String,
         goal_id: GoalId,
     },
+    StartFocus {
+        goal_id: GoalId,
+        mode: FocusMode,
+    },
+    CompleteFocus,
+    CancelFocus,
     ExportCsv,
     ExportMarkdown,
 }
@@ -134,15 +202,28 @@ pub enum UiAction {
 pub struct UiState {
     pub active_tab: Tab,
     pub mode: AppMode,
+    pub report_range: ReportRange,
+    pub now_ms: i64,
+    pub day_start_ms: i64,
+    pub rollover_hour: u8,
+    pub tz_offset_secs: i64,
     pub db_path: PathBuf,
     pub live: Option<LiveSnapshot>,
     pub goals: Vec<Goal>,
     pub rules: Vec<Rule>,
     pub progress: Vec<GoalProgress>,
+    pub goal_streaks: BTreeMap<GoalId, u32>,
     pub today_spans: Vec<ActivitySpan>,
     pub recent_spans: Vec<ActivitySpan>,
-    pub today_rollups: Vec<DailyRollup>,
+    pub range_spans: Vec<ActivitySpan>,
+    pub range_rollups: Vec<DailyRollup>,
     pub unassigned: Vec<UnassignedBucket>,
+    pub running_focus: Option<FocusSession>,
+    pub focus_goal_id: Option<GoalId>,
+    pub focus_preset: FocusPreset,
+    pub focus_note: String,
+    pub recent_sessions: Vec<FocusSession>,
+    pub timeline_zoom: f32,
     pub selected_goal: Option<GoalId>,
     pub goal_draft: GoalDraft,
     pub new_rule_kind: MatcherKind,
@@ -153,19 +234,32 @@ pub struct UiState {
 }
 
 impl UiState {
-    pub fn empty(db_path: PathBuf) -> Self {
+    pub fn empty(db_path: PathBuf, rollover_hour: u8, tz_offset_secs: i64) -> Self {
         Self {
             active_tab: Tab::Today,
             mode: AppMode::Normal,
+            report_range: ReportRange::Today,
+            now_ms: 0,
+            day_start_ms: 0,
+            rollover_hour,
+            tz_offset_secs,
             db_path,
             live: None,
             goals: Vec::new(),
             rules: Vec::new(),
             progress: Vec::new(),
+            goal_streaks: BTreeMap::new(),
             today_spans: Vec::new(),
             recent_spans: Vec::new(),
-            today_rollups: Vec::new(),
+            range_spans: Vec::new(),
+            range_rollups: Vec::new(),
             unassigned: Vec::new(),
+            running_focus: None,
+            focus_goal_id: None,
+            focus_preset: FocusPreset::Countdown45,
+            focus_note: String::new(),
+            recent_sessions: Vec::new(),
+            timeline_zoom: 1.0,
             selected_goal: None,
             goal_draft: GoalDraft::blank(),
             new_rule_kind: MatcherKind::ExeEquals,
@@ -208,5 +302,13 @@ impl UiState {
             presence: live.presence,
         };
         priority_core::rule::resolve_goals(&synthetic, &self.rules, None)
+    }
+
+    pub fn goal_name(&self, id: GoalId) -> &str {
+        self.goals
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.name.as_str())
+            .unwrap_or("Unknown")
     }
 }
