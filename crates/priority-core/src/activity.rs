@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Role a signal plays in a layered desktop snapshot.
@@ -171,6 +173,34 @@ impl LiveSnapshot {
     }
 }
 
+/// Returns true for Windows shell/chrome host processes that should stay out of reports
+/// and unassigned lists (both live and historically recorded).
+pub fn is_system_noise_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "searchhost.exe"
+            | "searchapp.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "lockapp.exe"
+            | "textinputhost.exe"
+            | "dwm.exe"
+            | "applicationframehost.exe"
+            | "priority.exe"
+    )
+}
+
+/// Resolves a user-defined alias first, falling back to [`friendly_app_name`].
+pub fn display_app_name(exe: &str, aliases: &BTreeMap<String, String>) -> String {
+    let key = exe.to_ascii_lowercase();
+    if let Some(alias) = aliases.get(&key)
+        && !alias.trim().is_empty()
+    {
+        return alias.trim().to_owned();
+    }
+    friendly_app_name(exe)
+}
+
 /// Maps raw executable filenames into crisp human-readable app names for display.
 pub fn friendly_app_name(exe: &str) -> String {
     let lower = exe.to_ascii_lowercase();
@@ -255,5 +285,22 @@ mod tests {
         };
 
         assert_eq!(snapshot.presence_state(180_000), PresenceState::Idle);
+    }
+
+    #[test]
+    fn aliases_and_system_noise_filter_work_case_insensitively() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "pathofexilesteam.exe".to_owned(),
+            "Path of Exile".to_owned(),
+        );
+        assert_eq!(
+            display_app_name("PathOfExileSteam.exe", &aliases),
+            "Path of Exile"
+        );
+        assert_eq!(display_app_name("wezterm-gui.exe", &aliases), "WezTerm");
+        assert!(is_system_noise_exe("SearchHost.exe"));
+        assert!(is_system_noise_exe("ShellExperienceHost.exe"));
+        assert!(!is_system_noise_exe("blender.exe"));
     }
 }

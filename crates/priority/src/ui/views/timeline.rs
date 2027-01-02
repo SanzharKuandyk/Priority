@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
     Stroke, Vec2,
 };
-use priority_core::activity::{ActivityLayer, ActivitySpan, PresenceState, friendly_app_name};
+use priority_core::activity::{ActivityLayer, ActivitySpan, PresenceState};
 use priority_core::goal::Goal;
 use priority_core::report::format_duration;
 use priority_core::rule::resolve_goals;
@@ -418,7 +418,7 @@ fn draw_graphical_timeline(
                                 let app_label = if span.presence == PresenceState::Idle {
                                     "Idle / AFK".to_owned()
                                 } else {
-                                    friendly_app_name(&span.exe)
+                                    state.display_name(&span.exe)
                                 };
 
                                 if lane_h >= 40.0 && inner.width() >= 48.0 {
@@ -515,7 +515,7 @@ fn draw_graphical_timeline(
                     )
                     .show(|ui| {
                         ui.label(
-                            RichText::new(friendly_app_name(&span.exe))
+                            RichText::new(state.display_name(&span.exe))
                                 .size(13.0)
                                 .strong()
                                 .color(Palette::TEXT),
@@ -525,8 +525,8 @@ fn draw_graphical_timeline(
                                 .size(11.5)
                                 .color(Palette::TEXT_SECONDARY),
                         );
-                        if !span.title.is_empty() {
-                            ui.label(RichText::new(&span.title).size(11.5).color(Palette::MUTED));
+                        if let Some(title) = state.visible_title(&span.title) {
+                            ui.label(RichText::new(title).size(11.5).color(Palette::MUTED));
                         }
                     });
                 }
@@ -594,6 +594,8 @@ fn selected_span_bar(
 ) {
     let (color, goal_opt) = span_visual(span, state);
     let goal_name = goal_opt.map(|g| g.name.clone());
+    let app_label = state.display_name(&span.exe);
+    let visible_title = state.visible_title(&span.title).map(str::to_owned);
     let path = state.exe_path_for(&span.exe).map(str::to_owned);
     let time_range = format!(
         "{} - {}",
@@ -605,7 +607,7 @@ fn selected_span_bar(
         ui.horizontal(|ui| {
             app_icon(ui, icons, &span.exe, path.as_deref(), 24.0);
             ui.label(
-                RichText::new(friendly_app_name(&span.exe))
+                RichText::new(&app_label)
                     .size(13.5)
                     .strong()
                     .color(Palette::TEXT),
@@ -638,10 +640,10 @@ fn selected_span_bar(
                 );
             });
         });
-        if !span.title.is_empty() {
+        if let Some(title) = visible_title.as_deref() {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(&span.title)
+                RichText::new(title)
                     .size(12.0)
                     .color(Palette::TEXT_SECONDARY),
             );
@@ -704,7 +706,7 @@ fn activity_log(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconCache
                     RichText::new(if span.presence == PresenceState::Idle {
                         "Idle".to_owned()
                     } else {
-                        friendly_app_name(&span.exe)
+                        state.display_name(&span.exe)
                     })
                     .strong()
                     .color(Palette::TEXT),
@@ -733,22 +735,24 @@ fn activity_log(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconCache
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format_duration(span.duration_ms()))
+                            .size(13.5)
                             .strong()
                             .monospace()
                             .color(Palette::TEXT),
                     );
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(time_range)
-                            .size(11.5)
+                            .size(12.0)
                             .monospace()
                             .color(Palette::MUTED),
                     );
                 });
             });
-            if !span.title.is_empty() {
+            if let Some(title) = state.visible_title(&span.title) {
                 ui.add_space(3.0);
                 ui.add(
-                    egui::Label::new(RichText::new(&span.title).size(12.0).color(Palette::MUTED))
+                    egui::Label::new(RichText::new(title).size(12.0).color(Palette::MUTED))
                         .truncate(),
                 );
             }

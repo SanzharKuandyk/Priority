@@ -5,7 +5,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, CornerRadius, Key, Margin, Modifiers, RichText, Stroke, Vec2};
-use priority_core::activity::{ActivityLayer, ActivitySpan, LiveSnapshot, PresenceState};
+use priority_core::activity::{
+    ActivityLayer, ActivitySpan, LiveSnapshot, PresenceState, is_system_noise_exe,
+};
 use priority_core::config::{
     Settings, default_db_path, default_live_path, logical_day_bounds_ms, logical_day_index,
 };
@@ -25,12 +27,13 @@ use priority_core::store::Store;
 use crate::daemon;
 use crate::daemon::platform::local_tz_offset_secs;
 
-use super::components::{ButtonKind, CONTROL_H, action_button};
+use super::components::{ButtonKind, CONTROL_H, action_button, close_icon_button};
 use super::icons::AppIconCache;
-use super::state::{GoalDraft, Tab, UiAction, UiState};
+use super::state::{GoalDraft, Tab, UiAction, UiState, UpdateCheckState};
 use super::theme::{Palette, apply_theme, status_dot};
 use super::updater::{
-    UpdateCheckEvent, UpdateInstallEvent, spawn_install_update, spawn_release_check,
+    UpdateCheckEvent, UpdateInstallEvent, open_data_folder, open_releases_page,
+    spawn_install_update, spawn_release_check,
 };
 use super::views;
 
@@ -46,8 +49,10 @@ pub struct PriorityApp {
     tz_offset_secs: i64,
     last_refresh: Instant,
     update_check_rx: Option<Receiver<UpdateCheckEvent>>,
+    update_check_manual: bool,
     update_install_rx: Option<Receiver<UpdateInstallEvent>>,
     pending_close: bool,
+    egui_ctx: egui::Context,
     icons: AppIconCache,
     state: UiState,
 }
@@ -86,15 +91,19 @@ impl PriorityApp {
             }
         };
 
+        state.update_check_state = UpdateCheckState::Checking;
+        let egui_ctx = cc.egui_ctx.clone();
         let mut app = Self {
             settings,
             store,
             live_path,
             tz_offset_secs,
             last_refresh: Instant::now() - IDLE_REFRESH_INTERVAL,
-            update_check_rx: Some(spawn_release_check()),
+            update_check_rx: Some(spawn_release_check(egui_ctx.clone())),
+            update_check_manual: false,
             update_install_rx: None,
             pending_close: false,
+            egui_ctx,
             icons: AppIconCache::new(),
             state,
         };
@@ -108,10 +117,32 @@ impl PriorityApp {
         {
             match event {
                 UpdateCheckEvent::Available(update) => {
+                    if self.update_check_manual {
+                        self.state.status_message = Some(format!(
+                            "Priority v{} is available on GitHub.",
+                            update.version
+                        ));
+                    }
                     self.state.available_update = Some(update);
+                    self.state.update_check_state = UpdateCheckState::Available;
                 }
-                UpdateCheckEvent::UpToDate => {}
+                UpdateCheckEvent::UpToDate => {
+                    self.state.available_update = None;
+                    self.state.update_check_state = UpdateCheckState::UpToDate;
+                    if self.update_check_manual {
+                        self.state.status_message = Some("Priority is up to date.".to_owned());
+                    }
+                }
+                UpdateCheckEvent::Failed(err) => {
+                    if self.update_check_manual {
+                        self.state.update_check_state = UpdateCheckState::Error(err.clone());
+                        self.state.status_message = Some(format!("Update check failed: {err}"));
+                    } else {
+                        self.state.update_check_state = UpdateCheckState::Idle;
+                    }
+                }
             }
+            self.update_check_manual = false;
             self.update_check_rx = None;
         }
 
@@ -170,12 +201,32 @@ impl PriorityApp {
             }
         };
 
-        let today_spans = store
+        let ignored_apps = store.load_ignored_apps().unwrap_or_default();
+        let app_aliases = store.load_app_aliases().unwrap_or_default();
+        let hide_window_titles = store
+            .get_pref("hide_window_titles")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let keep_span = |s: &ActivitySpan| -> bool {
+            s.presence == PresenceState::Idle
+                || s.layer == ActivityLayer::State
+                || (!is_system_noise_exe(&s.exe)
+                    && !ignored_apps.contains(&s.exe.to_ascii_lowercase()))
+        };
+
+        let today_spans: Vec<ActivitySpan> = store
             .load_spans_for_day(today, self.tz_offset_secs, self.settings.day_rollover_hour)
-            .unwrap_or_default();
-        let recent_spans = store
+            .unwrap_or_default()
+            .into_iter()
+            .filter(&keep_span)
+            .collect();
+        let recent_spans: Vec<ActivitySpan> = store
             .load_spans_between(now_ms - SEVEN_DAYS_MS, now_ms + 60_000)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(&keep_span)
+            .collect();
 
         let range_days = self.state.report_range.days();
         let start_day = today - (range_days - 1);
@@ -184,14 +235,30 @@ impl PriorityApp {
             self.tz_offset_secs,
             self.settings.day_rollover_hour,
         );
-        let range_spans = store
+        let range_spans: Vec<ActivitySpan> = store
             .load_spans_between(range_start_ms, now_ms + 60_000)
-            .unwrap_or_default();
-        let range_rollups = store.load_rollups(start_day, today).unwrap_or_default();
-        let streak_spans = store
+            .unwrap_or_default()
+            .into_iter()
+            .filter(&keep_span)
+            .collect();
+        let range_rollups: Vec<_> = store
+            .load_rollups(start_day, today)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                !is_system_noise_exe(&r.exe) && !ignored_apps.contains(&r.exe.to_ascii_lowercase())
+            })
+            .collect();
+        let streak_spans: Vec<ActivitySpan> = store
             .load_spans_between(now_ms - THIRTY_DAYS_MS, now_ms + 60_000)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(&keep_span)
+            .collect();
         let app_paths = store.load_app_paths().unwrap_or_default();
+        self.state.ignored_apps = ignored_apps;
+        self.state.app_aliases = app_aliases;
+        self.state.hide_window_titles = hide_window_titles;
 
         let mut running_focus = store.load_running_focus_session().unwrap_or(None);
         if let Some(session) = running_focus.as_mut() {
@@ -518,6 +585,94 @@ impl PriorityApp {
                 UiAction::CancelFocus => self.finish_focus(FocusStatus::Cancelled),
                 UiAction::ExportCsv => self.export_csv(),
                 UiAction::ExportMarkdown => self.export_markdown(),
+                UiAction::IgnoreExe(exe) => {
+                    let clean = exe.trim().to_owned();
+                    if !clean.is_empty()
+                        && let Some(store) = self.store.as_ref()
+                    {
+                        match store.add_ignored_app(&clean) {
+                            Ok(()) => {
+                                self.state.new_ignore_exe.clear();
+                                self.state.status_message =
+                                    Some(format!("Ignored {clean} across views."));
+                                needs_refresh = true;
+                            }
+                            Err(err) => {
+                                self.state.status_message =
+                                    Some(format!("Failed to ignore app: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::RestoreIgnoredExe(exe) => {
+                    if let Some(store) = self.store.as_ref() {
+                        match store.remove_ignored_app(&exe) {
+                            Ok(()) => {
+                                self.state.status_message = Some(format!("Restored {exe}."));
+                                needs_refresh = true;
+                            }
+                            Err(err) => {
+                                self.state.status_message =
+                                    Some(format!("Failed to restore app: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::SetAppAlias { exe, alias } => {
+                    let clean_exe = exe.trim().to_owned();
+                    let clean_alias = alias.trim().to_owned();
+                    if !clean_exe.is_empty()
+                        && !clean_alias.is_empty()
+                        && let Some(store) = self.store.as_ref()
+                    {
+                        match store.upsert_app_alias(&clean_exe, &clean_alias) {
+                            Ok(()) => {
+                                self.state.new_alias_exe.clear();
+                                self.state.new_alias_label.clear();
+                                self.state.status_message =
+                                    Some(format!("Aliased {clean_exe} -> {clean_alias}."));
+                                needs_refresh = true;
+                            }
+                            Err(err) => {
+                                self.state.status_message =
+                                    Some(format!("Failed to save alias: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::DeleteAppAlias(exe) => {
+                    if let Some(store) = self.store.as_ref() {
+                        match store.delete_app_alias(&exe) {
+                            Ok(()) => {
+                                self.state.status_message =
+                                    Some(format!("Removed alias for {exe}."));
+                                needs_refresh = true;
+                            }
+                            Err(err) => {
+                                self.state.status_message =
+                                    Some(format!("Failed to delete alias: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::SetHideWindowTitles(hide) => {
+                    self.state.hide_window_titles = hide;
+                    if let Some(store) = self.store.as_ref() {
+                        let _ = store.set_pref("hide_window_titles", if hide { "1" } else { "0" });
+                    }
+                    self.state.status_message = Some(if hide {
+                        "Privacy mode enabled: window titles hidden in UI.".to_owned()
+                    } else {
+                        "Window titles visible in UI.".to_owned()
+                    });
+                }
+                UiAction::CheckForUpdates => {
+                    if self.update_check_rx.is_none() && !self.state.update_installing {
+                        self.state.update_check_state = UpdateCheckState::Checking;
+                        self.update_check_manual = true;
+                        self.update_check_rx = Some(spawn_release_check(self.egui_ctx.clone()));
+                    }
+                }
                 UiAction::InstallUpdate => {
                     if !self.state.update_installing
                         && let Some(update) = self.state.available_update.clone()
@@ -527,7 +682,21 @@ impl PriorityApp {
                             "Downloading Priority v{} from GitHub...",
                             update.version
                         ));
-                        self.update_install_rx = Some(spawn_install_update(update));
+                        self.update_install_rx =
+                            Some(spawn_install_update(update, self.egui_ctx.clone()));
+                    }
+                }
+                UiAction::OpenReleasesPage => {
+                    let url = self
+                        .state
+                        .available_update
+                        .as_ref()
+                        .map(|u| u.html_url.as_str());
+                    open_releases_page(url);
+                }
+                UiAction::OpenDataFolder => {
+                    if let Some(dir) = self.state.db_path.parent() {
+                        open_data_folder(dir);
                     }
                 }
             }
@@ -733,6 +902,9 @@ pub fn draw_shell(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconCac
                                 Tab::Insights => {
                                     views::insights::show(ui, state, icons);
                                 }
+                                Tab::Settings => {
+                                    views::settings::show(ui, state);
+                                }
                                 Tab::Goals => {}
                             });
                     });
@@ -780,6 +952,7 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         (Tab::Timeline, "Timeline"),
                         (Tab::Goals, "Goals"),
                         (Tab::Insights, "Insights"),
+                        (Tab::Settings, "Settings"),
                     ] {
                         let selected = state.active_tab == tab;
                         let text_color = if selected {
@@ -825,45 +998,6 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 state.pending_actions.push(UiAction::SetMode(next_mode));
             }
 
-            let startup_label = if state.startup_enabled {
-                if wide { "Startup: On" } else { "Auto: On" }
-            } else if wide {
-                "Startup: Off"
-            } else {
-                "Auto: Off"
-            };
-            let startup_color = if state.startup_enabled {
-                Palette::MET
-            } else {
-                Palette::TEXT_SECONDARY
-            };
-            let startup_btn =
-                egui::Button::new(RichText::new(startup_label).size(12.0).color(startup_color))
-                    .fill(if state.startup_enabled {
-                        Palette::MET.linear_multiply(0.12)
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if state.startup_enabled {
-                            Palette::MET.linear_multiply(0.38)
-                        } else {
-                            Palette::BORDER_SUBTLE
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(0.0, CONTROL_H));
-            if ui
-                .add(startup_btn)
-                .on_hover_text(
-                    "Toggle PriorityTracker in Windows Startup (Task Manager -> Startup apps)",
-                )
-                .clicked()
-            {
-                state.pending_actions.push(UiAction::ToggleStartup);
-            }
-
             if action_button(ui, "Ctrl+K", ButtonKind::Subtle).clicked() {
                 state.palette_open = true;
                 state.palette_query.clear();
@@ -879,22 +1013,15 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 } else {
                     format!("Update v{}", update.version)
                 };
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(12.0)
-                        .strong()
-                        .color(Palette::ACCENT),
-                )
-                .fill(Palette::ACCENT.linear_multiply(0.16))
-                .stroke(Stroke::new(1.0, Palette::ACCENT.linear_multiply(0.55)))
-                .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(0.0, CONTROL_H));
                 let tip = format!(
                     "New GitHub release v{} available. Click to download and install.",
                     update.version
                 );
                 if ui
-                    .add_enabled(!state.update_installing, btn)
+                    .add_enabled_ui(!state.update_installing, |ui| {
+                        action_button(ui, &label, ButtonKind::Primary)
+                    })
+                    .inner
                     .on_hover_text(tip)
                     .clicked()
                 {
@@ -913,9 +1040,9 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(msg).size(12.0).color(Palette::TEXT_SECONDARY));
+                    ui.label(RichText::new(msg).size(12.5).color(Palette::TEXT_SECONDARY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").clicked() {
+                        if close_icon_button(ui).on_hover_text("Dismiss").clicked() {
                             state.pending_actions.push(UiAction::DismissStatus);
                         }
                     });

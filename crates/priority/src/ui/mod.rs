@@ -23,6 +23,7 @@ pub fn run(db_override: Option<PathBuf>, initial_tab: Option<&str>) -> eframe::R
         Some("timeline") => Tab::Timeline,
         Some("goals") => Tab::Goals,
         Some("insights") => Tab::Insights,
+        Some("settings") => Tab::Settings,
         _ => Tab::Today,
     };
 

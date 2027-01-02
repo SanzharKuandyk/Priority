@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -116,6 +116,20 @@ impl Store {
             CREATE TABLE IF NOT EXISTS app_metadata (
                 exe_key TEXT PRIMARY KEY,
                 exe_path TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ignored_apps (
+                exe_key TEXT PRIMARY KEY
+            );
+
+            CREATE TABLE IF NOT EXISTS app_aliases (
+                exe_key TEXT PRIMARY KEY,
+                alias TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ui_prefs (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
             ",
         )?;
@@ -769,6 +783,100 @@ impl Store {
         }
         Ok(map)
     }
+
+    pub fn add_ignored_app(&self, exe: &str) -> Result<(), StoreError> {
+        let key = exe.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ignored_apps (exe_key) VALUES (?1)",
+            params![key],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_ignored_app(&self, exe: &str) -> Result<(), StoreError> {
+        let key = exe.trim().to_ascii_lowercase();
+        self.conn
+            .execute("DELETE FROM ignored_apps WHERE exe_key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn load_ignored_apps(&self) -> Result<BTreeSet<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT exe_key FROM ignored_apps ORDER BY exe_key ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = BTreeSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    pub fn upsert_app_alias(&self, exe: &str, alias: &str) -> Result<(), StoreError> {
+        let key = exe.trim().to_ascii_lowercase();
+        let clean_alias = alias.trim();
+        if key.is_empty() || clean_alias.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "
+            INSERT INTO app_aliases (exe_key, alias)
+            VALUES (?1, ?2)
+            ON CONFLICT(exe_key) DO UPDATE SET alias = excluded.alias
+            ",
+            params![key, clean_alias],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_app_alias(&self, exe: &str) -> Result<(), StoreError> {
+        let key = exe.trim().to_ascii_lowercase();
+        self.conn
+            .execute("DELETE FROM app_aliases WHERE exe_key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn load_app_aliases(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT exe_key, alias FROM app_aliases ORDER BY exe_key ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (key, alias) = row?;
+            map.insert(key, alias);
+        }
+        Ok(map)
+    }
+
+    pub fn set_pref(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "
+            INSERT INTO ui_prefs (key, value)
+            VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pref(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM ui_prefs WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
 }
 
 fn intern_on(conn: &Connection, value: &str) -> Result<i64, StoreError> {
@@ -929,5 +1037,47 @@ mod tests {
 
         store.delete_goal(coding.id).expect("delete goal");
         assert_eq!(store.list_goals().expect("after goal delete").len(), 2);
+    }
+
+    #[test]
+    fn persists_ignored_apps_aliases_and_prefs() {
+        let store = Store::open_in_memory().expect("open memory store");
+        store.add_ignored_app("Taskmgr.exe").expect("add ignore");
+        assert!(
+            store
+                .load_ignored_apps()
+                .expect("load")
+                .contains("taskmgr.exe")
+        );
+
+        store
+            .remove_ignored_app("taskmgr.exe")
+            .expect("remove ignore");
+        assert!(store.load_ignored_apps().expect("load empty").is_empty());
+
+        store
+            .upsert_app_alias("PathOfExileSteam.exe", "Path of Exile")
+            .expect("add alias");
+        assert_eq!(
+            store
+                .load_app_aliases()
+                .expect("load aliases")
+                .get("pathofexilesteam.exe")
+                .map(String::as_str),
+            Some("Path of Exile")
+        );
+        store
+            .delete_app_alias("pathofexilesteam.exe")
+            .expect("delete alias");
+        assert!(store.load_app_aliases().expect("empty aliases").is_empty());
+
+        store.set_pref("hide_window_titles", "1").expect("set pref");
+        assert_eq!(
+            store
+                .get_pref("hide_window_titles")
+                .expect("get pref")
+                .as_deref(),
+            Some("1")
+        );
     }
 }

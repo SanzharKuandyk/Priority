@@ -24,63 +24,159 @@ pub enum ButtonKind {
     Danger,
 }
 
-/// Renders a uniform-height button (`CONTROL_H = 30px`) with consistent padding and contrast.
+/// Renders a pixel-exact uniform-height button (`CONTROL_H = 30px`) using `StrokeKind::Inside`
+/// so Primary, Secondary, Subtle, and Danger buttons always have the exact same outer height.
 pub fn action_button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> Response {
-    let (fill, text_color, stroke) = match kind {
-        ButtonKind::Primary => (Palette::ACCENT, Color32::from_rgb(10, 14, 22), Stroke::NONE),
+    let (base_fill, hover_fill, text_color, base_stroke, hover_stroke) = match kind {
+        ButtonKind::Primary => (
+            Palette::ACCENT,
+            Color32::from_rgb(114, 169, 255),
+            Color32::from_rgb(10, 14, 22),
+            Stroke::new(1.0, Palette::ACCENT),
+            Stroke::new(1.0, Color32::from_rgb(134, 184, 255)),
+        ),
         ButtonKind::Secondary => (
             Palette::INPUT_BG,
+            Palette::SURFACE_ELEVATED,
             Palette::TEXT,
             Stroke::new(1.0, Palette::BORDER),
+            Stroke::new(1.0, Palette::ACCENT.linear_multiply(0.65)),
         ),
         ButtonKind::Subtle => (
             Color32::TRANSPARENT,
+            Palette::SURFACE_ELEVATED,
             Palette::TEXT_SECONDARY,
             Stroke::new(1.0, Palette::BORDER_SUBTLE),
+            Stroke::new(1.0, Palette::BORDER),
         ),
         ButtonKind::Danger => (
             Palette::OVER.linear_multiply(0.14),
+            Palette::OVER.linear_multiply(0.24),
             Palette::OVER,
             Stroke::new(1.0, Palette::OVER.linear_multiply(0.45)),
+            Stroke::new(1.0, Palette::OVER.linear_multiply(0.75)),
         ),
     };
 
-    let rich = if kind == ButtonKind::Primary {
-        RichText::new(label).size(12.5).strong().color(text_color)
-    } else {
-        RichText::new(label).size(12.5).color(text_color)
-    };
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let width = (galley.size().x + 26.0).max(52.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_H), Sense::click());
 
-    let btn = egui::Button::new(rich)
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(0.0, CONTROL_H));
-    ui.add(btn)
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let (fill, stroke) = if !enabled {
+            (
+                base_fill.linear_multiply(0.55),
+                Stroke::new(base_stroke.width, base_stroke.color.linear_multiply(0.55)),
+            )
+        } else if response.is_pointer_button_down_on() {
+            (hover_fill.linear_multiply(0.92), hover_stroke)
+        } else if response.hovered() {
+            (hover_fill, hover_stroke)
+        } else {
+            (base_fill, base_stroke)
+        };
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(7),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = Pos2::new(
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        );
+        let fg = if enabled {
+            text_color
+        } else {
+            text_color.linear_multiply(0.6)
+        };
+        ui.painter().galley(text_pos, galley, fg);
+    }
+
+    response
+}
+
+/// Crisp vector close button (`24x24`) for dismissing status notices without cramped text pills.
+pub fn close_icon_button(ui: &mut egui::Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        if hovered || response.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), Palette::SURFACE_HOVER);
+        }
+        let color = if hovered {
+            Palette::TEXT
+        } else {
+            Palette::MUTED
+        };
+        let c = rect.center();
+        let d = 4.2;
+        let stroke = Stroke::new(1.5, color);
+        ui.painter().line_segment(
+            [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+            stroke,
+        );
+    }
+    response
 }
 
 /// Uniform compact pill toggle (`26px` height) for filters, presets, and date ranges.
 pub fn pill_toggle(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
-    let (fill, text_color, stroke) = if selected {
+    let (base_fill, hover_fill, text_color, stroke) = if selected {
         (
             Palette::ACCENT.linear_multiply(0.20),
+            Palette::ACCENT.linear_multiply(0.28),
             Palette::ACCENT,
             Stroke::new(1.0, Palette::ACCENT.linear_multiply(0.60)),
         )
     } else {
         (
             Palette::INPUT_BG,
+            Palette::SURFACE_ELEVATED,
             Palette::TEXT_SECONDARY,
             Stroke::new(1.0, Palette::BORDER_SUBTLE),
         )
     };
 
-    let btn = egui::Button::new(RichText::new(label).size(12.0).color(text_color))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(13))
-        .min_size(Vec2::new(0.0, 26.0));
-    ui.add(btn)
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let width = (galley.size().x + 22.0).max(36.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            hover_fill
+        } else {
+            base_fill
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(13),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = Pos2::new(
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    response
 }
 
 /// Uniform semantic status badge (`BADGE_H = 24px`) so badges never misalign next to buttons.
@@ -393,17 +489,17 @@ pub fn donut_chart(
         }
 
         painter.text(
-            Pos2::new(center.x, center.y - 7.0),
+            Pos2::new(center.x, center.y - 8.0),
             Align2::CENTER_CENTER,
             center_value,
-            FontId::monospace(16.0),
+            FontId::monospace(20.0),
             Palette::TEXT,
         );
         painter.text(
-            Pos2::new(center.x, center.y + 11.0),
+            Pos2::new(center.x, center.y + 13.0),
             Align2::CENTER_CENTER,
             center_caption,
-            FontId::proportional(10.5),
+            FontId::proportional(11.0),
             Palette::MUTED,
         );
 
@@ -412,8 +508,8 @@ pub fn donut_chart(
 
         ui.vertical(|ui| {
             ui.set_width((ui.available_width()).max(120.0));
-            ui.spacing_mut().interact_size.y = 20.0;
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.spacing_mut().item_spacing.y = 5.0;
             if slices.is_empty() || total_ms <= 0 {
                 ui.add_space(14.0);
                 ui.label(
@@ -432,7 +528,7 @@ pub fn donut_chart(
                         .rect_filled(sw, CornerRadius::same(2), slice.color);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&slice.label).size(12.0).color(Palette::TEXT),
+                            RichText::new(&slice.label).size(13.0).color(Palette::TEXT),
                         )
                         .truncate(),
                     );
@@ -440,14 +536,16 @@ pub fn donut_chart(
                         ui.label(
                             RichText::new(format!("{pct}%"))
                                 .monospace()
-                                .size(11.5)
+                                .size(12.5)
                                 .color(Palette::MUTED),
                         );
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(format_duration(slice.ms))
                                 .monospace()
-                                .size(11.5)
-                                .color(Palette::TEXT_SECONDARY),
+                                .size(13.5)
+                                .strong()
+                                .color(Palette::TEXT),
                         );
                     });
                 });

@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use priority_core::activity::{ActivityLayer, ActivitySpan, LiveSnapshot};
+use priority_core::activity::{ActivityLayer, ActivitySpan, LiveSnapshot, display_app_name};
 use priority_core::focus::{FocusMode, FocusSession};
 use priority_core::goal::{
     AppMode, ControlLevel, Goal, GoalGroup, GoalId, GoalKind, GoalProgress, Schedule,
@@ -17,6 +17,16 @@ pub enum Tab {
     Timeline,
     Goals,
     Insights,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +235,18 @@ pub enum UiAction {
     CancelFocus,
     ExportCsv,
     ExportMarkdown,
+    IgnoreExe(String),
+    RestoreIgnoredExe(String),
+    SetAppAlias {
+        exe: String,
+        alias: String,
+    },
+    DeleteAppAlias(String),
+    SetHideWindowTitles(bool),
+    CheckForUpdates,
     InstallUpdate,
+    OpenReleasesPage,
+    OpenDataFolder,
     DismissStatus,
 }
 
@@ -250,6 +271,12 @@ pub struct UiState {
     pub range_spans: Vec<ActivitySpan>,
     pub range_rollups: Vec<DailyRollup>,
     pub app_paths: BTreeMap<String, String>,
+    pub ignored_apps: BTreeSet<String>,
+    pub app_aliases: BTreeMap<String, String>,
+    pub hide_window_titles: bool,
+    pub new_ignore_exe: String,
+    pub new_alias_exe: String,
+    pub new_alias_label: String,
     pub unassigned: Vec<UnassignedBucket>,
     pub running_focus: Option<FocusSession>,
     pub focus_goal_id: Option<GoalId>,
@@ -268,6 +295,7 @@ pub struct UiState {
     pub new_rule_value: String,
     pub new_rule_attribution: Attribution,
     pub available_update: Option<ReleaseUpdate>,
+    pub update_check_state: UpdateCheckState,
     pub update_installing: bool,
     pub status_message: Option<String>,
     pub pending_actions: Vec<UiAction>,
@@ -296,6 +324,12 @@ impl UiState {
             range_spans: Vec::new(),
             range_rollups: Vec::new(),
             app_paths: BTreeMap::new(),
+            ignored_apps: BTreeSet::new(),
+            app_aliases: BTreeMap::new(),
+            hide_window_titles: false,
+            new_ignore_exe: String::new(),
+            new_alias_exe: String::new(),
+            new_alias_label: String::new(),
             unassigned: Vec::new(),
             running_focus: None,
             focus_goal_id: None,
@@ -314,6 +348,7 @@ impl UiState {
             new_rule_value: String::new(),
             new_rule_attribution: Attribution::Exclusive,
             available_update: None,
+            update_check_state: UpdateCheckState::Idle,
             update_installing: false,
             status_message: None,
             pending_actions: Vec::new(),
@@ -376,5 +411,17 @@ impl UiState {
             .find(|g| g.id == id)
             .map(|g| g.name.as_str())
             .unwrap_or("Unknown")
+    }
+
+    pub fn display_name(&self, exe: &str) -> String {
+        display_app_name(exe, &self.app_aliases)
+    }
+
+    pub fn visible_title<'a>(&self, title: &'a str) -> Option<&'a str> {
+        if self.hide_window_titles || title.is_empty() {
+            None
+        } else {
+            Some(title)
+        }
     }
 }

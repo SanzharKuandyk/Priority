@@ -617,6 +617,11 @@ fn synthetic_state(tab: Tab) -> UiState {
     state.today_spans = today_spans;
     state.recent_spans = range_spans.clone();
     state.range_spans = range_spans;
+    state.ignored_apps.insert("taskmgr.exe".to_owned());
+    state.app_aliases.insert(
+        "pathofexilesteam.exe".to_owned(),
+        "Path of Exile".to_owned(),
+    );
     state
 }
 
@@ -639,8 +644,12 @@ fn render_ui_offscreen() {
             (Tab::Timeline, "timeline"),
             (Tab::Goals, "goals"),
             (Tab::Insights, "insights"),
+            (Tab::Settings, "settings"),
         ] {
             let mut state = synthetic_state(tab);
+            if tab == Tab::Today && suffix == "wide" {
+                state.status_message = Some("Disabled Start with Windows.".to_owned());
+            }
             let path = out_dir.join(format!("{name}-{suffix}.png"));
             render_state_to_png(&mut state, w, h, 0.0, &path);
         }

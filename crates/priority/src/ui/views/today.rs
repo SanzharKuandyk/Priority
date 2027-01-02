@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use priority_core::activity::{ActivityLayer, PresenceState, friendly_app_name};
+use priority_core::activity::{ActivityLayer, PresenceState};
 use priority_core::focus::FocusMode;
 use priority_core::goal::{Goal, GoalKind, GoalProgress, GoalRuntimeState};
 use priority_core::report::{format_duration, format_timer, hourly_activity_buckets};
@@ -143,13 +143,16 @@ fn active_card_body(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconC
         let display_name = if exe.is_empty() {
             "Waiting for activity".to_owned()
         } else {
-            friendly_app_name(exe)
+            state.display_name(exe)
         };
-        let title = live
-            .active_title
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .unwrap_or("Switch to an app to see live context");
+        let title = if state.hide_window_titles {
+            "Window titles hidden (Privacy mode)"
+        } else {
+            live.active_title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Switch to an app to see live context")
+        };
 
         let matched_ids = state.active_goal_ids();
         let matched_goal_name = matched_ids
@@ -226,7 +229,7 @@ fn active_card_body(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconC
                 let names: Vec<String> = live
                     .audio_exes
                     .iter()
-                    .map(|e| friendly_app_name(e))
+                    .map(|e| state.display_name(e))
                     .collect();
                 audio_badge(ui, &names.join(", "), Palette::LEARN);
             }
@@ -526,7 +529,7 @@ fn build_today_distribution(state: &UiState) -> Vec<DonutSlice> {
         }
         let dur = span.duration_ms();
         if dur > 0 {
-            *by_app.entry(friendly_app_name(&span.exe)).or_insert(0) += dur;
+            *by_app.entry(state.display_name(&span.exe)).or_insert(0) += dur;
         }
     }
     let mut sorted: Vec<_> = by_app.into_iter().collect();
@@ -570,8 +573,9 @@ fn goal_row(ui: &mut egui::Ui, state: &mut UiState, goal: &Goal, progress: &Goal
                 ui.label(
                     RichText::new(ratio_text)
                         .monospace()
-                        .size(12.5)
-                        .color(Palette::TEXT_SECONDARY),
+                        .size(14.0)
+                        .strong()
+                        .color(Palette::TEXT),
                 );
             });
         });
@@ -682,46 +686,49 @@ fn unassigned_section(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIco
 
     for bucket in buckets.iter().take(6) {
         let path = state.exe_path_for(&bucket.exe).map(str::to_owned);
+        let label = state.display_name(&bucket.exe);
+        let visible_title = state.visible_title(&bucket.sample_title).map(str::to_owned);
         row_card(ui, false, |ui| {
             ui.horizontal(|ui| {
                 app_icon(ui, icons, &bucket.exe, path.as_deref(), 22.0);
-                ui.label(
-                    RichText::new(friendly_app_name(&bucket.exe))
-                        .strong()
-                        .color(Palette::TEXT),
-                );
+                ui.label(RichText::new(&label).strong().color(Palette::TEXT));
                 badge(
                     ui,
                     &format_duration(bucket.total_ms),
                     Palette::TEXT_SECONDARY,
                 );
-                if !bucket.sample_title.is_empty() {
+                if let Some(title) = visible_title.as_deref() {
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(&bucket.sample_title)
-                                .size(12.0)
-                                .color(Palette::MUTED),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(title).size(12.0).color(Palette::MUTED))
+                            .truncate(),
                     );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if goal_choices.is_empty() {
-                        return;
+                    if action_button(ui, "Ignore", ButtonKind::Subtle)
+                        .on_hover_text(
+                            "Hide this app from reports and Unassigned (reversible in Settings)",
+                        )
+                        .clicked()
+                    {
+                        state
+                            .pending_actions
+                            .push(UiAction::IgnoreExe(bucket.exe.clone()));
                     }
-                    egui::ComboBox::from_id_salt(("assign", &bucket.exe))
-                        .selected_text("Assign...")
-                        .show_ui(ui, |ui| {
-                            for (id, name) in &goal_choices {
-                                if ui.selectable_label(false, name).clicked() {
-                                    state.pending_actions.push(UiAction::AssignExeToGoal {
-                                        exe: bucket.exe.clone(),
-                                        goal_id: *id,
-                                    });
+                    if !goal_choices.is_empty() {
+                        egui::ComboBox::from_id_salt(("assign", &bucket.exe))
+                            .selected_text("Assign...")
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &goal_choices {
+                                    if ui.selectable_label(false, name).clicked() {
+                                        state.pending_actions.push(UiAction::AssignExeToGoal {
+                                            exe: bucket.exe.clone(),
+                                            goal_id: *id,
+                                        });
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    }
                 });
             });
         });

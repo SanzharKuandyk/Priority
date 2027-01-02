@@ -1,16 +1,17 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+use eframe::egui;
 use serde_json::Value;
 
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/SanzharKuandyk/Priority/releases/latest";
-const RELEASES_PAGE_URL: &str = "https://github.com/SanzharKuandyk/Priority/releases/latest";
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const RELEASES_PAGE_URL: &str = "https://github.com/SanzharKuandyk/Priority/releases";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_JSON_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: usize = 128 * 1024 * 1024;
 
@@ -26,6 +27,7 @@ pub struct ReleaseUpdate {
 pub enum UpdateCheckEvent {
     Available(ReleaseUpdate),
     UpToDate,
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -35,31 +37,37 @@ pub enum UpdateInstallEvent {
     Failed(String),
 }
 
-/// Checks GitHub's latest release endpoint once on a background thread when the UI opens.
-/// Never runs inside the headless daemon and stays silent if offline or rate-limited.
-pub fn spawn_release_check() -> Receiver<UpdateCheckEvent> {
+/// Checks GitHub's latest release endpoint on a background thread and immediately wakes `egui`
+/// when the response arrives. Never runs inside the headless daemon.
+pub fn spawn_release_check(ctx: egui::Context) -> Receiver<UpdateCheckEvent> {
     let (tx, rx) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("priority-update-check".to_owned())
         .spawn(move || {
             let event = match check_latest_release() {
                 Ok(Some(update)) => UpdateCheckEvent::Available(update),
-                _ => UpdateCheckEvent::UpToDate,
+                Ok(None) => UpdateCheckEvent::UpToDate,
+                Err(err) => UpdateCheckEvent::Failed(err),
             };
             let _ = tx.send(event);
+            ctx.request_repaint();
         });
     rx
 }
 
 /// Downloads the Windows installer from GitHub Releases and launches it silently with
 /// `/CLOSEAPPLICATIONS /LAUNCHAFTERUPDATE /REOPENUI`, or falls back to opening the release page.
-pub fn spawn_install_update(update: ReleaseUpdate) -> Receiver<UpdateInstallEvent> {
+pub fn spawn_install_update(
+    update: ReleaseUpdate,
+    ctx: egui::Context,
+) -> Receiver<UpdateInstallEvent> {
     let (tx, rx) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("priority-update-install".to_owned())
         .spawn(move || {
             let event = install_or_open(&update);
             let _ = tx.send(event);
+            ctx.request_repaint();
         });
     rx
 }
@@ -67,7 +75,13 @@ pub fn spawn_install_update(update: ReleaseUpdate) -> Receiver<UpdateInstallEven
 pub fn open_releases_page(url: Option<&str>) {
     let target = url.unwrap_or(RELEASES_PAGE_URL);
     if target.starts_with("https://") {
-        platform::open_url(target);
+        platform::open_shell_target(target);
+    }
+}
+
+pub fn open_data_folder(path: &Path) {
+    if let Some(s) = path.to_str() {
+        platform::open_shell_target(s);
     }
 }
 
@@ -76,7 +90,7 @@ fn check_latest_release() -> Result<Option<ReleaseUpdate>, String> {
         LATEST_RELEASE_API_URL,
         Some("Accept: application/vnd.github+json\r\n"),
         MAX_JSON_BYTES,
-        8_000,
+        5_000,
     )?;
     parse_release_json(&body, CURRENT_VERSION)
 }
@@ -257,11 +271,11 @@ mod platform {
     use std::ptr;
 
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+        WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -284,10 +298,11 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn open_get_request(
+    fn open_get_request_with_proxy(
         url: &str,
         extra_headers: Option<&str>,
         receive_timeout_ms: i32,
+        access_type: u32,
     ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
         let (host, port, path) = parse_https_url(url)?;
         let ua = to_wide(&format!("Priority/{CURRENT_VERSION}"));
@@ -298,7 +313,7 @@ mod platform {
         unsafe {
             let session = WinHttpHandle(WinHttpOpen(
                 ua.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                access_type,
                 ptr::null(),
                 ptr::null(),
                 0,
@@ -307,7 +322,7 @@ mod platform {
                 return Err("WinHttpOpen failed".to_owned());
             }
 
-            let _ = WinHttpSetTimeouts(session.0, 5_000, 8_000, 10_000, receive_timeout_ms);
+            let _ = WinHttpSetTimeouts(session.0, 3_000, 4_000, 6_000, receive_timeout_ms);
 
             let connect = WinHttpHandle(WinHttpConnect(session.0, host_w.as_ptr(), port, 0));
             if connect.0.is_null() {
@@ -360,6 +375,29 @@ mod platform {
 
             Ok((session, connect, request))
         }
+    }
+
+    /// Tries direct HTTPS first to skip Windows WPAD auto-proxy stalls (which can add 5-10s),
+    /// falling back to system automatic proxy only if a corporate/custom proxy is required.
+    fn open_get_request(
+        url: &str,
+        extra_headers: Option<&str>,
+        receive_timeout_ms: i32,
+    ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
+        open_get_request_with_proxy(
+            url,
+            extra_headers,
+            receive_timeout_ms,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+        )
+        .or_else(|_| {
+            open_get_request_with_proxy(
+                url,
+                extra_headers,
+                receive_timeout_ms,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            )
+        })
     }
 
     pub fn http_get_bytes(
@@ -454,14 +492,14 @@ mod platform {
         file.flush().map_err(|e| e.to_string())
     }
 
-    pub fn open_url(url: &str) {
+    pub fn open_shell_target(target: &str) {
         let verb = to_wide("open");
-        let target = to_wide(url);
+        let target_w = to_wide(target);
         unsafe {
             ShellExecuteW(
                 ptr::null_mut(),
                 verb.as_ptr(),
-                target.as_ptr(),
+                target_w.as_ptr(),
                 ptr::null(),
                 ptr::null(),
                 SW_SHOWNORMAL,
@@ -492,7 +530,7 @@ mod platform {
         Err("unsupported platform".to_owned())
     }
 
-    pub fn open_url(_url: &str) {}
+    pub fn open_shell_target(_target: &str) {}
 }
 
 #[cfg(test)]

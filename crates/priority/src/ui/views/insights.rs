@@ -2,7 +2,6 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use priority_core::activity::friendly_app_name;
 use priority_core::config::logical_day_index;
 use priority_core::focus::FocusStatus;
 use priority_core::goal::GoalKind;
@@ -92,7 +91,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconCache) {
         ui.label(
             RichText::new(value)
                 .monospace()
-                .size(22.0)
+                .size(25.0)
                 .strong()
                 .color(color),
         );
@@ -217,7 +216,7 @@ fn goal_vs_actual_body(ui: &mut egui::Ui, state: &UiState) {
                     );
                 },
             );
-            let bar_w = (ui.available_width() - 126.0).max(60.0);
+            let bar_w = (ui.available_width() - 138.0).max(60.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(3), Palette::TRACK);
@@ -239,8 +238,9 @@ fn goal_vs_actual_body(ui: &mut egui::Ui, state: &UiState) {
                 ui.label(
                     RichText::new(format_duration(actual_ms))
                         .monospace()
-                        .size(11.5)
-                        .color(Palette::TEXT_SECONDARY),
+                        .size(13.5)
+                        .strong()
+                        .color(Palette::TEXT),
                 );
             });
         });
@@ -370,7 +370,7 @@ fn top_apps_column(ui: &mut egui::Ui, state: &UiState, icons: &mut AppIconCache)
             ui.horizontal(|ui| {
                 app_icon(ui, icons, &exe, path.as_deref(), 22.0);
                 ui.label(
-                    RichText::new(friendly_app_name(&exe))
+                    RichText::new(state.display_name(&exe))
                         .strong()
                         .color(Palette::TEXT),
                 );
@@ -378,7 +378,9 @@ fn top_apps_column(ui: &mut egui::Ui, state: &UiState, icons: &mut AppIconCache)
                     ui.label(
                         RichText::new(format_duration(ms))
                             .monospace()
-                            .color(Palette::TEXT_SECONDARY),
+                            .size(13.5)
+                            .strong()
+                            .color(Palette::TEXT),
                     );
                 });
             });
