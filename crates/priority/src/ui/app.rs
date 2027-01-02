@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, CornerRadius, Key, Margin, Modifiers, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Key, Margin, Modifiers, RichText, Stroke, Vec2};
 use priority_core::activity::{ActivityLayer, ActivitySpan, LiveSnapshot, PresenceState};
 use priority_core::config::{
     Settings, default_db_path, default_live_path, logical_day_bounds_ms, logical_day_index,
@@ -24,8 +25,13 @@ use priority_core::store::Store;
 use crate::daemon;
 use crate::daemon::platform::local_tz_offset_secs;
 
+use super::components::{ButtonKind, CONTROL_H, action_button};
+use super::icons::AppIconCache;
 use super::state::{GoalDraft, Tab, UiAction, UiState};
 use super::theme::{Palette, apply_theme, status_dot};
+use super::updater::{
+    UpdateCheckEvent, UpdateInstallEvent, spawn_install_update, spawn_release_check,
+};
 use super::views;
 
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -39,11 +45,19 @@ pub struct PriorityApp {
     live_path: PathBuf,
     tz_offset_secs: i64,
     last_refresh: Instant,
+    update_check_rx: Option<Receiver<UpdateCheckEvent>>,
+    update_install_rx: Option<Receiver<UpdateInstallEvent>>,
+    pending_close: bool,
+    icons: AppIconCache,
     state: UiState,
 }
 
 impl PriorityApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, db_override: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        db_override: Option<PathBuf>,
+        initial_tab: Tab,
+    ) -> Self {
         apply_theme(&cc.egui_ctx);
 
         let settings = Settings::default();
@@ -63,6 +77,7 @@ impl PriorityApp {
         }
 
         let mut state = UiState::empty(db_path.clone(), settings.day_rollover_hour, tz_offset_secs);
+        state.active_tab = initial_tab;
         let store = match Store::open(&db_path) {
             Ok(store) => Some(store),
             Err(err) => {
@@ -77,21 +92,57 @@ impl PriorityApp {
             live_path,
             tz_offset_secs,
             last_refresh: Instant::now() - IDLE_REFRESH_INTERVAL,
+            update_check_rx: Some(spawn_release_check()),
+            update_install_rx: None,
+            pending_close: false,
+            icons: AppIconCache::new(),
             state,
         };
         app.refresh_snapshot();
         app
     }
 
+    fn poll_update_channels(&mut self) {
+        if let Some(rx) = self.update_check_rx.as_ref()
+            && let Ok(event) = rx.try_recv()
+        {
+            match event {
+                UpdateCheckEvent::Available(update) => {
+                    self.state.available_update = Some(update);
+                }
+                UpdateCheckEvent::UpToDate => {}
+            }
+            self.update_check_rx = None;
+        }
+
+        if let Some(rx) = self.update_install_rx.as_ref()
+            && let Ok(event) = rx.try_recv()
+        {
+            self.state.update_installing = false;
+            self.update_install_rx = None;
+            match event {
+                UpdateInstallEvent::LaunchedInstaller => {
+                    self.state.status_message = Some("Launching installer...".to_owned());
+                    self.pending_close = true;
+                }
+                UpdateInstallEvent::OpenedReleasePage => {
+                    self.state.status_message =
+                        Some("Opened GitHub release page in your browser.".to_owned());
+                }
+                UpdateInstallEvent::Failed(err) => {
+                    self.state.status_message = Some(format!("Update failed: {err}"));
+                }
+            }
+        }
+    }
+
     fn refresh_snapshot(&mut self) {
         self.last_refresh = Instant::now();
         self.state.daemon_running = daemon::startup::is_daemon_running();
         self.state.startup_enabled = daemon::startup::is_windows_startup_enabled();
-        self.state.live = if self.state.daemon_running {
-            read_live_snapshot(&self.live_path)
-        } else {
-            None
-        };
+        self.state.live = read_live_snapshot(&self.live_path).filter(|live| {
+            self.state.daemon_running || (current_epoch_ms() - live.timestamp_ms).abs() < 60_000
+        });
 
         let Some(store) = self.store.as_ref() else {
             return;
@@ -140,6 +191,7 @@ impl PriorityApp {
         let streak_spans = store
             .load_spans_between(now_ms - THIRTY_DAYS_MS, now_ms + 60_000)
             .unwrap_or_default();
+        let app_paths = store.load_app_paths().unwrap_or_default();
 
         let mut running_focus = store.load_running_focus_session().unwrap_or(None);
         if let Some(session) = running_focus.as_mut() {
@@ -172,6 +224,7 @@ impl PriorityApp {
         self.state.recent_spans = recent_spans;
         self.state.range_spans = range_spans;
         self.state.range_rollups = range_rollups;
+        self.state.app_paths = app_paths;
         self.state.running_focus = running_focus;
         self.state.recent_sessions = recent_sessions;
 
@@ -465,6 +518,18 @@ impl PriorityApp {
                 UiAction::CancelFocus => self.finish_focus(FocusStatus::Cancelled),
                 UiAction::ExportCsv => self.export_csv(),
                 UiAction::ExportMarkdown => self.export_markdown(),
+                UiAction::InstallUpdate => {
+                    if !self.state.update_installing
+                        && let Some(update) = self.state.available_update.clone()
+                    {
+                        self.state.update_installing = true;
+                        self.state.status_message = Some(format!(
+                            "Downloading Priority v{} from GitHub...",
+                            update.version
+                        ));
+                        self.update_install_rx = Some(spawn_install_update(update));
+                    }
+                }
             }
         }
 
@@ -594,50 +659,93 @@ impl eframe::App for PriorityApp {
             self.state.palette_open = false;
         }
 
-        let interval = if self.state.running_focus.is_some() {
+        let interval = if self.state.running_focus.is_some() || self.state.update_installing {
             FOCUS_REFRESH_INTERVAL
         } else {
             IDLE_REFRESH_INTERVAL
         };
+        self.poll_update_channels();
+        if self.pending_close {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.last_refresh.elapsed() >= interval {
             self.refresh_snapshot();
         }
         self.state.now_ms = current_epoch_ms();
         ui.request_repaint_after(interval);
 
-        egui::Panel::top("top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(Palette::BG)
-                    .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(24, 12)),
-            )
-            .show(ui, |ui| {
-                top_bar(ui, &mut self.state);
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Palette::BG)
-                    .inner_margin(Margin::symmetric(24, 16)),
-            )
-            .show(ui, |ui| match self.state.active_tab {
-                Tab::Today => views::today::show(ui, &mut self.state),
-                Tab::Timeline => views::timeline::show(ui, &mut self.state),
-                Tab::Goals => views::goals::show(ui, &mut self.state),
-                Tab::Insights => views::insights::show(ui, &mut self.state),
-            });
-
-        if self.state.palette_open {
-            command_palette(ui, &mut self.state);
-        }
+        draw_shell(ui, &mut self.state, &mut self.icons);
 
         self.apply_actions();
     }
 }
 
+/// Pure UI rendering entry point shared between the live `eframe` window and headless offscreen
+/// screenshot tests (zero I/O inside frame construction).
+pub fn draw_shell(ui: &mut egui::Ui, state: &mut UiState, icons: &mut AppIconCache) {
+    egui::Panel::top("top_bar")
+        .frame(
+            egui::Frame::new()
+                .fill(Palette::BG)
+                .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
+                .inner_margin(Margin::symmetric(20, 11)),
+        )
+        .show(ui, |ui| {
+            top_bar(ui, state);
+        });
+
+    // Outer full-bleed scroll container keeps the scrollbar flush at the window edge
+    // so it never overlaps cards inside the page margin.
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(Palette::BG)
+                .inner_margin(Margin::ZERO),
+        )
+        .show(ui, |ui| match state.active_tab {
+            Tab::Goals => {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        views::goals::show(ui, state);
+                    });
+            }
+            _ => {
+                egui::ScrollArea::vertical()
+                    .id_salt(("page_scroll", state.active_tab as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin {
+                                left: 20,
+                                right: 26,
+                                top: 16,
+                                bottom: 24,
+                            })
+                            .show(ui, |ui| match state.active_tab {
+                                Tab::Today => {
+                                    views::today::show(ui, state, icons);
+                                }
+                                Tab::Timeline => {
+                                    views::timeline::show(ui, state, icons);
+                                }
+                                Tab::Insights => {
+                                    views::insights::show(ui, state, icons);
+                                }
+                                Tab::Goals => {}
+                            });
+                    });
+            }
+        });
+
+    if state.palette_open {
+        command_palette(ui, state);
+    }
+}
+
 fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
+    let wide = ui.available_width() >= 900.0;
     ui.horizontal(|ui| {
         let dot_color = if state.running_focus.is_some() {
             Palette::MET
@@ -657,7 +765,7 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 .strong()
                 .color(Palette::TEXT),
         );
-        ui.add_space(18.0);
+        ui.add_space(if wide { 16.0 } else { 8.0 });
 
         egui::Frame::new()
             .fill(Palette::SURFACE)
@@ -688,7 +796,8 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                             egui::Button::new(RichText::new(label).size(12.5).color(text_color))
                                 .fill(fill)
                                 .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(6));
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(0.0, 26.0));
                         if ui.add(button).clicked() {
                             state.active_tab = tab;
                         }
@@ -700,6 +809,8 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
             let mut next_mode = state.mode;
             egui::ComboBox::from_id_salt("mode_switch")
                 .selected_text(mode_label(state.mode))
+                .width(76.0)
+                .height(CONTROL_H)
                 .show_ui(ui, |ui| {
                     for mode in [
                         AppMode::Normal,
@@ -715,20 +826,34 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
             }
 
             let startup_label = if state.startup_enabled {
-                "Startup: On"
-            } else {
+                if wide { "Startup: On" } else { "Auto: On" }
+            } else if wide {
                 "Startup: Off"
+            } else {
+                "Auto: Off"
             };
             let startup_color = if state.startup_enabled {
                 Palette::MET
             } else {
-                Palette::MUTED
+                Palette::TEXT_SECONDARY
             };
             let startup_btn =
-                egui::Button::new(RichText::new(startup_label).size(11.5).color(startup_color))
-                    .fill(Palette::SURFACE)
-                    .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(6));
+                egui::Button::new(RichText::new(startup_label).size(12.0).color(startup_color))
+                    .fill(if state.startup_enabled {
+                        Palette::MET.linear_multiply(0.12)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if state.startup_enabled {
+                            Palette::MET.linear_multiply(0.38)
+                        } else {
+                            Palette::BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(0.0, CONTROL_H));
             if ui
                 .add(startup_btn)
                 .on_hover_text(
@@ -739,39 +864,56 @@ fn top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 state.pending_actions.push(UiAction::ToggleStartup);
             }
 
-            let palette_btn = egui::Button::new(
-                RichText::new("Ctrl+K")
-                    .monospace()
-                    .size(11.0)
-                    .color(Palette::MUTED),
-            )
-            .fill(Palette::SURFACE)
-            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add(palette_btn).clicked() {
+            if action_button(ui, "Ctrl+K", ButtonKind::Subtle).clicked() {
                 state.palette_open = true;
                 state.palette_query.clear();
             }
 
-            if ui
-                .button(RichText::new("Refresh").size(12.0).color(Palette::MUTED))
-                .clicked()
-            {
+            if wide && action_button(ui, "Refresh", ButtonKind::Subtle).clicked() {
                 state.pending_actions.push(UiAction::RefreshNow);
+            }
+
+            if let Some(update) = state.available_update.clone() {
+                let label = if state.update_installing {
+                    "Updating...".to_owned()
+                } else {
+                    format!("Update v{}", update.version)
+                };
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(12.0)
+                        .strong()
+                        .color(Palette::ACCENT),
+                )
+                .fill(Palette::ACCENT.linear_multiply(0.16))
+                .stroke(Stroke::new(1.0, Palette::ACCENT.linear_multiply(0.55)))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(0.0, CONTROL_H));
+                let tip = format!(
+                    "New GitHub release v{} available. Click to download and install.",
+                    update.version
+                );
+                if ui
+                    .add_enabled(!state.update_installing, btn)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    state.pending_actions.push(UiAction::InstallUpdate);
+                }
             }
         });
     });
 
     if let Some(msg) = state.status_message.clone() {
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         egui::Frame::new()
             .fill(Palette::SURFACE)
-            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 4))
+            .stroke(Stroke::new(1.0, Palette::BORDER))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(msg).size(11.5).color(Palette::MUTED));
+                    ui.label(RichText::new(msg).size(12.0).color(Palette::TEXT_SECONDARY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("x").clicked() {
                             state.pending_actions.push(UiAction::DismissStatus);
@@ -828,7 +970,10 @@ fn command_palette(ui: &mut egui::Ui, state: &mut UiState) {
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(6));
-                if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                if ui
+                    .add_sized([ui.available_width(), CONTROL_H], btn)
+                    .clicked()
+                {
                     match cmd {
                         "tab_today" => state.active_tab = Tab::Today,
                         "tab_timeline" => state.active_tab = Tab::Timeline,

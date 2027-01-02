@@ -1,30 +1,32 @@
-use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Stroke};
 use priority_core::goal::{ControlLevel, GoalGroup, GoalId, GoalKind};
 use priority_core::report::format_duration;
 use priority_core::rule::{Attribution, MatchExpr, Rule, RuleId, preview_match_ms};
 
+use crate::ui::components::{ButtonKind, action_button, badge, full_card, pill_toggle, row_card};
 use crate::ui::state::{MatcherKind, UiAction, UiState};
-use crate::ui::theme::{
-    Palette, card_frame, compact_card_frame, group_color, pill, primary_button, section_heading,
-    status_dot,
-};
+use crate::ui::theme::{Palette, group_color, section_heading, status_dot};
 
 const WEEKDAYS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     let total_w = ui.available_width();
-    let sidebar_w = (total_w * 0.30).clamp(220.0, 290.0);
+    let total_h = ui.available_height();
+    let sidebar_w = (total_w * 0.28).clamp(210.0, 280.0);
+    let right_w = (total_w - sidebar_w - 16.0).max(360.0);
 
     ui.horizontal_top(|ui| {
-        ui.allocate_ui(egui::vec2(sidebar_w, ui.available_height()), |ui| {
-            left_list(ui, state);
-        });
-        ui.add_space(16.0);
-        ui.allocate_ui(
-            egui::vec2(
-                (total_w - sidebar_w - 16.0).max(360.0),
-                ui.available_height(),
-            ),
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(sidebar_w, total_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                left_list(ui, state);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_w, total_h),
+            Layout::top_down(Align::Min),
             |ui| {
                 right_editor(ui, state);
             },
@@ -35,13 +37,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 fn left_list(ui: &mut egui::Ui, state: &mut UiState) {
     ui.horizontal(|ui| {
         section_heading(ui, "GOALS");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(primary_button("+ New")).clicked() {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if action_button(ui, "+ New", ButtonKind::Primary).clicked() {
                 state.start_new_goal();
             }
         });
     });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     let targets: Vec<_> = state
         .goals
@@ -61,15 +63,15 @@ fn left_list(ui: &mut egui::Ui, state: &mut UiState) {
         .show(ui, |ui| {
             if !targets.is_empty() {
                 section_heading(ui, "TARGETS");
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 for (id, name, mins, group, kind) in targets {
                     sidebar_goal_item(ui, state, id, &name, mins, group, kind);
                 }
-                ui.add_space(10.0);
+                ui.add_space(12.0);
             }
             if !caps.is_empty() {
                 section_heading(ui, "LIMITS");
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 for (id, name, mins, group, kind) in caps {
                     sidebar_goal_item(ui, state, id, &name, mins, group, kind);
                 }
@@ -99,29 +101,29 @@ fn sidebar_goal_item(
         .stroke(Stroke::new(
             1.0,
             if selected {
-                accent.linear_multiply(0.55)
+                accent.linear_multiply(0.65)
             } else {
                 Palette::BORDER_SUBTLE
             },
         ))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(12, 8));
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9));
 
     let resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             status_dot(ui, accent, true);
-            ui.label(RichText::new(name).size(13.0).strong().color(if selected {
+            ui.label(RichText::new(name).size(13.5).strong().color(if selected {
                 Palette::TEXT
             } else {
-                Palette::MUTED
+                Palette::TEXT_SECONDARY
             }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{prefix}{target_mins}m"))
                         .monospace()
                         .size(11.5)
-                        .color(Palette::FAINT),
+                        .color(Palette::MUTED),
                 );
             });
         });
@@ -137,36 +139,35 @@ fn sidebar_goal_item(
     {
         state.select_goal(id);
     }
-    ui.add_space(4.0);
+    ui.add_space(5.0);
 }
 
 fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
     egui::ScrollArea::vertical()
         .id_salt("goal_editor")
         .show(ui, |ui| {
-            card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            full_card(ui, |ui| {
                 let heading = if state.goal_draft.id.is_some() {
                     "EDIT GOAL"
                 } else {
                     "NEW GOAL"
                 };
                 section_heading(ui, heading);
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 egui::Grid::new("goal_editor_grid")
                     .num_columns(2)
-                    .spacing([18.0, 10.0])
+                    .spacing([20.0, 12.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Name").color(Palette::MUTED));
+                        ui.label(RichText::new("Name").color(Palette::TEXT_SECONDARY));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.goal_draft.name)
-                                .desired_width(260.0)
+                                .desired_width(280.0)
                                 .hint_text("e.g. Blender, Deep Coding"),
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("Type").color(Palette::MUTED));
+                        ui.label(RichText::new("Type").color(Palette::TEXT_SECONDARY));
                         ui.horizontal(|ui| {
                             for (kind, label) in [
                                 (GoalKind::Target, "Target"),
@@ -174,36 +175,14 @@ fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
                                 (GoalKind::WeeklyQuota, "Weekly"),
                                 (GoalKind::Budget, "Budget"),
                             ] {
-                                let active = state.goal_draft.kind == kind;
-                                let btn = egui::Button::new(RichText::new(label).size(12.0).color(
-                                    if active {
-                                        Palette::ACCENT
-                                    } else {
-                                        Palette::MUTED
-                                    },
-                                ))
-                                .fill(if active {
-                                    Palette::ACCENT.linear_multiply(0.18)
-                                } else {
-                                    Palette::SURFACE_ELEVATED
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if active {
-                                        Palette::ACCENT.linear_multiply(0.45)
-                                    } else {
-                                        Palette::BORDER_SUBTLE
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add(btn).clicked() {
+                                if pill_toggle(ui, label, state.goal_draft.kind == kind).clicked() {
                                     state.goal_draft.kind = kind;
                                 }
                             }
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Group").color(Palette::MUTED));
+                        ui.label(RichText::new("Group").color(Palette::TEXT_SECONDARY));
                         egui::ComboBox::from_id_salt("goal_group")
                             .selected_text(format!("{:?}", state.goal_draft.group))
                             .show_ui(ui, |ui| {
@@ -223,7 +202,7 @@ fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("Target").color(Palette::MUTED));
+                        ui.label(RichText::new("Target").color(Palette::TEXT_SECONDARY));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::DragValue::new(&mut state.goal_draft.target_mins)
@@ -242,33 +221,40 @@ fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Schedule").color(Palette::MUTED));
+                        ui.label(RichText::new("Schedule").color(Palette::TEXT_SECONDARY));
                         ui.horizontal(|ui| {
                             for (idx, day) in WEEKDAYS.iter().enumerate() {
                                 let bit = 1u8 << idx;
                                 let active = (state.goal_draft.active_days_mask & bit) != 0;
-                                let btn = egui::Button::new(RichText::new(*day).size(11.5).color(
+                                let btn = egui::Button::new(RichText::new(*day).size(12.0).color(
                                     if active {
-                                        Palette::ACCENT
+                                        Palette::TEXT
                                     } else {
-                                        Palette::FAINT
+                                        Palette::MUTED
                                     },
                                 ))
                                 .fill(if active {
-                                    Palette::ACCENT.linear_multiply(0.22)
+                                    Palette::ACCENT.linear_multiply(0.20)
                                 } else {
-                                    Palette::TRACK
+                                    Palette::INPUT_BG
                                 })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(5));
-                                if ui.add_sized([28.0, 24.0], btn).clicked() {
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if active {
+                                        Palette::ACCENT.linear_multiply(0.60)
+                                    } else {
+                                        Palette::BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized([30.0, 28.0], btn).clicked() {
                                     state.goal_draft.active_days_mask ^= bit;
                                 }
                             }
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Control").color(Palette::MUTED));
+                        ui.label(RichText::new("Control").color(Palette::TEXT_SECONDARY));
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("goal_control")
                                 .selected_text(format!("{:?}", state.goal_draft.control))
@@ -287,7 +273,7 @@ fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
                                     }
                                 });
                             ui.add_space(12.0);
-                            ui.label(RichText::new("Priority").color(Palette::MUTED));
+                            ui.label(RichText::new("Priority").color(Palette::TEXT_SECONDARY));
                             ui.add(
                                 egui::DragValue::new(&mut state.goal_draft.priority)
                                     .range(-100..=100),
@@ -296,24 +282,22 @@ fn right_editor(ui: &mut egui::Ui, state: &mut UiState) {
                         ui.end_row();
                     });
 
-                ui.add_space(14.0);
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if ui.add(primary_button("Save Goal")).clicked() {
+                    if action_button(ui, "Save Goal", ButtonKind::Primary).clicked() {
                         state
                             .pending_actions
                             .push(UiAction::SaveGoal(state.goal_draft.clone()));
                     }
                     if let Some(id) = state.goal_draft.id
-                        && ui
-                            .button(RichText::new("Delete").color(Palette::OVER))
-                            .clicked()
+                        && action_button(ui, "Delete", ButtonKind::Danger).clicked()
                     {
                         state.pending_actions.push(UiAction::DeleteGoal(id));
                     }
                 });
 
                 if let Some(goal_id) = state.goal_draft.id {
-                    ui.add_space(20.0);
+                    ui.add_space(22.0);
                     rules_section(ui, state, goal_id);
                 }
             });
@@ -334,36 +318,32 @@ fn rules_section(ui: &mut egui::Ui, state: &mut UiState, goal_id: GoalId) {
     if rules.is_empty() {
         ui.label(
             RichText::new("No rules yet - add one below to auto-track this goal.")
-                .size(12.0)
-                .color(Palette::FAINT),
+                .size(12.5)
+                .color(Palette::MUTED),
         );
     }
 
     for rule in rules {
         let preview_ms = preview_match_ms(&rule, &state.recent_spans);
-        compact_card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        row_card(ui, false, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(describe_matcher(&rule.matcher)).color(Palette::TEXT));
                 if rule.attribution == Attribution::CoCount {
-                    pill(ui, "co-count", Palette::LEARN);
+                    badge(ui, "co-count", Palette::LEARN);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("Remove").size(11.5).color(Palette::MUTED))
-                        .clicked()
-                    {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, "Remove", ButtonKind::Subtle).clicked() {
                         state.pending_actions.push(UiAction::DeleteRule(rule.id));
                     }
-                    pill(
+                    badge(
                         ui,
                         &format!("{} (7d)", format_duration(preview_ms)),
-                        Palette::MUTED,
+                        Palette::TEXT_SECONDARY,
                     );
                 });
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(5.0);
     }
 
     ui.add_space(10.0);
@@ -406,14 +386,14 @@ fn rules_section(ui: &mut egui::Ui, state: &mut UiState, goal_id: GoalId) {
             priority: state.goal_draft.priority,
         };
         let match_ms = preview_match_ms(&candidate, &state.recent_spans);
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            pill(
+            badge(
                 ui,
                 &format!("Preview: {} in last 7 days", format_duration(match_ms)),
                 Palette::ACCENT,
             );
-            if ui.add(primary_button("+ Add Rule")).clicked() {
+            if action_button(ui, "+ Add Rule", ButtonKind::Primary).clicked() {
                 state.pending_actions.push(UiAction::AddRule {
                     goal_id,
                     matcher: candidate.matcher,

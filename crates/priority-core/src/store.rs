@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -110,6 +111,11 @@ impl Store {
                 active_ms INTEGER NOT NULL,
                 passive_media_ms INTEGER NOT NULL,
                 PRIMARY KEY (day_index, goal_id, exe_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS app_metadata (
+                exe_key TEXT PRIMARY KEY,
+                exe_path TEXT NOT NULL
             );
             ",
         )?;
@@ -732,6 +738,36 @@ impl Store {
     /// Expose helper for future upsert paths that reuse `self.conn`.
     pub fn ensure_interned(&self, value: &str) -> Result<i64, StoreError> {
         self.intern(value)
+    }
+
+    pub fn upsert_app_path(&self, exe: &str, exe_path: &str) -> Result<(), StoreError> {
+        if exe.is_empty() || exe_path.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "
+            INSERT INTO app_metadata (exe_key, exe_path)
+            VALUES (?1, ?2)
+            ON CONFLICT(exe_key) DO UPDATE SET exe_path = excluded.exe_path
+            ",
+            params![exe.to_ascii_lowercase(), exe_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_app_paths(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT exe_key, exe_path FROM app_metadata")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (key, path) = row?;
+            map.insert(key, path);
+        }
+        Ok(map)
     }
 }
 

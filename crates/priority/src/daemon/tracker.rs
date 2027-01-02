@@ -239,6 +239,7 @@ mod tests {
             timestamp_ms: ts,
             primary: Some(WindowInfo {
                 exe: exe.to_owned(),
+                exe_path: None,
                 title: title.to_owned(),
                 pid: 1,
                 is_fullscreen: false,
@@ -287,6 +288,7 @@ mod tests {
         let mut s1 = snapshot(0, "blender.exe", "doughnut.blend", 0);
         s1.visible.push(WindowInfo {
             exe: "chrome.exe".to_owned(),
+            exe_path: None,
             title: "Tutorial".to_owned(),
             pid: 2,
             is_fullscreen: false,

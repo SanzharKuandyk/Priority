@@ -102,6 +102,108 @@ pub fn compute_streak_days(
     streak
 }
 
+/// Per-day stacked breakdown used by multi-day trend bar charts in Insights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyBreakdown {
+    pub day_index: i64,
+    pub target_ms: i64,
+    pub cap_ms: i64,
+    pub unassigned_ms: i64,
+}
+
+impl DailyBreakdown {
+    pub fn total_ms(&self) -> i64 {
+        self.target_ms + self.cap_ms + self.unassigned_ms
+    }
+}
+
+/// Computes `(active_ms, passive_media_ms)` per hour slot (`0..24` relative to `day_start_ms`).
+pub fn hourly_activity_buckets(
+    spans: &[crate::activity::ActivitySpan],
+    day_start_ms: i64,
+) -> [(i64, i64); 24] {
+    use crate::activity::{ActivityLayer, PresenceState};
+
+    const MS_PER_HOUR: i64 = 3_600_000;
+    let mut buckets = [(0i64, 0i64); 24];
+
+    for span in spans {
+        if span.layer != ActivityLayer::Primary || span.presence == PresenceState::Idle {
+            continue;
+        }
+        for (hour, slot) in buckets.iter_mut().enumerate() {
+            let h_start = day_start_ms + (hour as i64) * MS_PER_HOUR;
+            let h_end = h_start + MS_PER_HOUR;
+            let overlap = span.end_ms.min(h_end) - span.start_ms.max(h_start);
+            if overlap <= 0 {
+                continue;
+            }
+            match span.presence {
+                PresenceState::Active => slot.0 += overlap,
+                PresenceState::PassiveMedia => slot.1 += overlap,
+                PresenceState::Idle => {}
+            }
+        }
+    }
+
+    buckets
+}
+
+/// Computes stacked daily totals (`target_ms`, `cap_ms`, `unassigned_ms`) across `[start_day, start_day + days)`.
+pub fn daily_category_series(
+    spans: &[crate::activity::ActivitySpan],
+    goals: &[crate::goal::Goal],
+    rules: &[crate::rule::Rule],
+    start_day: i64,
+    days: i64,
+    tz_offset_secs: i64,
+    rollover_hour: u8,
+) -> Vec<DailyBreakdown> {
+    use crate::activity::{ActivityLayer, PresenceState};
+    use crate::config::logical_day_index;
+    use crate::goal::GoalKind;
+    use crate::rule::resolve_goals;
+
+    let count = days.max(1) as usize;
+    let mut series: Vec<DailyBreakdown> = (0..count)
+        .map(|offset| DailyBreakdown {
+            day_index: start_day + offset as i64,
+            target_ms: 0,
+            cap_ms: 0,
+            unassigned_ms: 0,
+        })
+        .collect();
+
+    for span in spans {
+        if span.layer != ActivityLayer::Primary || span.presence == PresenceState::Idle {
+            continue;
+        }
+        let dur = span.duration_ms();
+        if dur <= 0 {
+            continue;
+        }
+        let day = logical_day_index(span.start_ms, tz_offset_secs, rollover_hour);
+        if day < start_day || day >= start_day + days {
+            continue;
+        }
+        let entry = &mut series[(day - start_day) as usize];
+        let resolved = resolve_goals(span, rules, None);
+        if let Some(first_id) = resolved.first()
+            && let Some(goal) = goals.iter().find(|g| g.id == *first_id)
+        {
+            if goal.kind == GoalKind::Cap {
+                entry.cap_ms += dur;
+            } else {
+                entry.target_ms += dur;
+            }
+        } else {
+            entry.unassigned_ms += dur;
+        }
+    }
+
+    series
+}
+
 pub fn export_markdown(summary: &PeriodSummary) -> String {
     format!(
         "# Priority Report — {}\n\n- Tracked: {}\n- Focus sessions: {}\n- Avg purity: {:.0}%\n- Deep blocks (45m+): {}\n- Goals met: {}/{}\n",
@@ -158,5 +260,24 @@ mod tests {
         // Today not met yet keeps yesterday's streak alive.
         assert_eq!(compute_streak_days(&days, 13, 20 * 60_000), 3);
         assert_eq!(compute_streak_days(&days, 14, 20 * 60_000), 0);
+    }
+
+    #[test]
+    fn splits_span_across_hourly_buckets() {
+        use crate::activity::{ActivityLayer, ActivitySpan, PresenceState};
+
+        let day_start = 0;
+        let span = ActivitySpan {
+            start_ms: 90 * 60_000,
+            end_ms: 150 * 60_000,
+            layer: ActivityLayer::Primary,
+            exe: "blender.exe".to_owned(),
+            title: "scene.blend".to_owned(),
+            workspace: None,
+            presence: PresenceState::Active,
+        };
+        let buckets = hourly_activity_buckets(&[span], day_start);
+        assert_eq!(buckets[1], (30 * 60_000, 0));
+        assert_eq!(buckets[2], (30 * 60_000, 0));
     }
 }

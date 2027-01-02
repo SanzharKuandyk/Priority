@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ pub struct DaemonState<'a, S: SignalSource> {
     tz_offset_secs: i64,
     last_flush_ms: i64,
     last_live: Option<LiveSnapshot>,
+    recorded_paths: BTreeSet<String>,
 }
 
 impl<'a, S: SignalSource> DaemonState<'a, S> {
@@ -38,6 +40,7 @@ impl<'a, S: SignalSource> DaemonState<'a, S> {
             tz_offset_secs,
             last_flush_ms: now_ms,
             last_live: None,
+            recorded_paths: BTreeSet::new(),
         }
     }
 
@@ -45,19 +48,32 @@ impl<'a, S: SignalSource> DaemonState<'a, S> {
         let now_ms = current_epoch_ms();
         let mut snapshot = self.source.snapshot(now_ms);
 
-        // Ignore Priority's own window so opening the dashboard doesn't overwrite what the user
-        // was actually working on or pollute the timeline/unassigned queue.
-        let is_self_focused = snapshot
+        // Remember executable paths for Windows icon extraction in the UI.
+        if let Some(window) = snapshot.primary.as_ref()
+            && let Some(path) = window.exe_path.as_deref()
+        {
+            self.record_app_path(&window.exe, path);
+        }
+        for window in &snapshot.visible {
+            if let Some(path) = window.exe_path.as_deref() {
+                self.record_app_path(&window.exe, path);
+            }
+        }
+
+        // Ignore Priority's own window or filtered transient OS shell chrome so checking the
+        // dashboard or switching workspaces doesn't overwrite the real active app.
+        let ignore_primary = snapshot
             .primary
             .as_ref()
-            .is_some_and(|w| w.exe.eq_ignore_ascii_case("priority.exe"));
-        if is_self_focused {
+            .is_none_or(|w| w.exe.eq_ignore_ascii_case("priority.exe"));
+        if ignore_primary {
             snapshot.primary = None;
             if let Some(prev) = self.last_live.as_ref()
                 && let Some(exe) = prev.active_exe.as_ref()
             {
                 snapshot.primary = Some(priority_core::activity::WindowInfo {
                     exe: exe.clone(),
+                    exe_path: prev.active_exe_path.clone(),
                     title: prev.active_title.clone().unwrap_or_default(),
                     pid: 0,
                     is_fullscreen: prev.is_fullscreen,
@@ -65,7 +81,7 @@ impl<'a, S: SignalSource> DaemonState<'a, S> {
             }
         }
 
-        if !is_self_focused {
+        if !ignore_primary {
             self.tracker.ingest(&snapshot);
         }
 
@@ -105,6 +121,13 @@ impl<'a, S: SignalSource> DaemonState<'a, S> {
         let spans = self.tracker.finish_all(now_ms);
         self.flush_spans(&spans);
         let _ = std::fs::remove_file(self.live_path);
+    }
+
+    fn record_app_path(&mut self, exe: &str, path: &str) {
+        let key = exe.to_ascii_lowercase();
+        if self.recorded_paths.insert(key) {
+            let _ = self.store.upsert_app_path(exe, path);
+        }
     }
 
     fn flush_spans(&mut self, spans: &[priority_core::activity::ActivitySpan]) {

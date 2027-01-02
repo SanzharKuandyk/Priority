@@ -3,7 +3,7 @@
 ; and never modifies tracking data in %LOCALAPPDATA%\Priority.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 
 #ifndef BinaryPath
@@ -66,20 +66,45 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\priority.exe"; Description: "{cm:LaunchProgram,Priority}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\priority.exe"; Parameters: "--daemon"; Flags: nowait skipifnotsilent; Check: ShouldLaunchAfterSilentUpdate
+Filename: "{app}\priority.exe"; Flags: nowait skipifnotsilent; Check: ShouldReopenUiAfterSilentUpdate
+Filename: "{app}\priority.exe"; Parameters: "--daemon"; Flags: nowait skipifnotsilent; Check: ShouldLaunchDaemonAfterSilentUpdate
 
 [Code]
-function ShouldLaunchAfterSilentUpdate: Boolean;
+function HasSwitch(const SwitchName: String): Boolean;
 var
   I: Integer;
 begin
   Result := False;
   for I := 1 to ParamCount do
   begin
-    if CompareText(ParamStr(I), '/LAUNCHAFTERUPDATE') = 0 then
+    if CompareText(ParamStr(I), SwitchName) = 0 then
     begin
       Result := True;
       Exit;
     end;
+  end;
+end;
+
+function ShouldReopenUiAfterSilentUpdate: Boolean;
+begin
+  Result := HasSwitch('/REOPENUI');
+end;
+
+function ShouldLaunchDaemonAfterSilentUpdate: Boolean;
+begin
+  Result := HasSwitch('/LAUNCHAFTERUPDATE') and (not HasSwitch('/REOPENUI'));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExePath: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  ExePath := ExpandConstant('{app}\priority.exe');
+  if FileExists(ExePath) then
+  begin
+    Exec(ExePath, '--stop-daemon', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(350);
   end;
 end;

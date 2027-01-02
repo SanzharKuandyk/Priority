@@ -9,12 +9,33 @@ use priority_core::goal::{
 use priority_core::report::DailyRollup;
 use priority_core::rule::{Attribution, MatchExpr, Rule, RuleId, UnassignedBucket};
 
+use super::updater::ReleaseUpdate;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Today,
     Timeline,
     Goals,
     Insights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineRange {
+    Fit,
+    Day24h,
+    Zoom2x,
+    Zoom4x,
+}
+
+impl TimelineRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Day24h => "24h",
+            Self::Zoom2x => "2x",
+            Self::Zoom4x => "4x",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +75,11 @@ pub enum FocusPreset {
 impl FocusPreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Stopwatch => "Stopwatch",
+            Self::Stopwatch => "Open",
             Self::Countdown25 => "25m",
             Self::Countdown45 => "45m",
-            Self::Pomodoro25 => "Pomodoro",
-            Self::Flowtime => "Flowtime",
+            Self::Pomodoro25 => "Pomo",
+            Self::Flowtime => "Flow",
         }
     }
 
@@ -204,6 +225,7 @@ pub enum UiAction {
     CancelFocus,
     ExportCsv,
     ExportMarkdown,
+    InstallUpdate,
     DismissStatus,
 }
 
@@ -227,6 +249,7 @@ pub struct UiState {
     pub recent_spans: Vec<ActivitySpan>,
     pub range_spans: Vec<ActivitySpan>,
     pub range_rollups: Vec<DailyRollup>,
+    pub app_paths: BTreeMap<String, String>,
     pub unassigned: Vec<UnassignedBucket>,
     pub running_focus: Option<FocusSession>,
     pub focus_goal_id: Option<GoalId>,
@@ -234,8 +257,9 @@ pub struct UiState {
     pub focus_note: String,
     pub expanded_goal: Option<GoalId>,
     pub recent_sessions: Vec<FocusSession>,
-    pub timeline_zoom: f32,
+    pub timeline_range: TimelineRange,
     pub timeline_filter: Option<ActivityLayer>,
+    pub timeline_selected: Option<usize>,
     pub palette_open: bool,
     pub palette_query: String,
     pub selected_goal: Option<GoalId>,
@@ -243,6 +267,8 @@ pub struct UiState {
     pub new_rule_kind: MatcherKind,
     pub new_rule_value: String,
     pub new_rule_attribution: Attribution,
+    pub available_update: Option<ReleaseUpdate>,
+    pub update_installing: bool,
     pub status_message: Option<String>,
     pub pending_actions: Vec<UiAction>,
 }
@@ -252,7 +278,7 @@ impl UiState {
         Self {
             active_tab: Tab::Today,
             mode: AppMode::Normal,
-            report_range: ReportRange::Today,
+            report_range: ReportRange::Week,
             now_ms: 0,
             day_start_ms: 0,
             rollover_hour,
@@ -269,6 +295,7 @@ impl UiState {
             recent_spans: Vec::new(),
             range_spans: Vec::new(),
             range_rollups: Vec::new(),
+            app_paths: BTreeMap::new(),
             unassigned: Vec::new(),
             running_focus: None,
             focus_goal_id: None,
@@ -276,8 +303,9 @@ impl UiState {
             focus_note: String::new(),
             expanded_goal: None,
             recent_sessions: Vec::new(),
-            timeline_zoom: 1.0,
+            timeline_range: TimelineRange::Fit,
             timeline_filter: None,
+            timeline_selected: None,
             palette_open: false,
             palette_query: String::new(),
             selected_goal: None,
@@ -285,6 +313,8 @@ impl UiState {
             new_rule_kind: MatcherKind::ExeEquals,
             new_rule_value: String::new(),
             new_rule_attribution: Attribution::Exclusive,
+            available_update: None,
+            update_installing: false,
             status_message: None,
             pending_actions: Vec::new(),
         }
@@ -322,6 +352,22 @@ impl UiState {
             presence: live.presence,
         };
         priority_core::rule::resolve_goals(&synthetic, &self.rules, None)
+    }
+
+    pub fn exe_path_for(&self, exe: &str) -> Option<&str> {
+        let key = exe.to_ascii_lowercase();
+        if let Some(p) = self.app_paths.get(&key) {
+            return Some(p.as_str());
+        }
+        if let Some(live) = self.live.as_ref()
+            && live
+                .active_exe
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(exe))
+        {
+            return live.active_exe_path.as_deref();
+        }
+        None
     }
 
     pub fn goal_name(&self, id: GoalId) -> &str {

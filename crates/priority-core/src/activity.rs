@@ -48,6 +48,8 @@ pub enum PresenceState {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub exe: String,
+    #[serde(default)]
+    pub exe_path: Option<String>,
     pub title: String,
     pub pid: u32,
     pub is_fullscreen: bool,
@@ -127,6 +129,8 @@ impl ActivitySpan {
 pub struct LiveSnapshot {
     pub timestamp_ms: i64,
     pub active_exe: Option<String>,
+    #[serde(default)]
+    pub active_exe_path: Option<String>,
     pub active_title: Option<String>,
     pub workspace: Option<String>,
     #[serde(default)]
@@ -141,19 +145,22 @@ pub struct LiveSnapshot {
 impl LiveSnapshot {
     pub fn from_snapshot(snapshot: &SignalSnapshot, afk_threshold_ms: u64) -> Self {
         let presence = snapshot.presence_state(afk_threshold_ms);
-        let (active_exe, active_title, is_fullscreen) = match snapshot.primary.as_ref() {
-            Some(window) => (
-                Some(window.exe.clone()),
-                Some(window.title.clone()),
-                window.is_fullscreen,
-            ),
-            None => (None, None, false),
-        };
+        let (active_exe, active_exe_path, active_title, is_fullscreen) =
+            match snapshot.primary.as_ref() {
+                Some(window) => (
+                    Some(window.exe.clone()),
+                    window.exe_path.clone(),
+                    Some(window.title.clone()),
+                    window.is_fullscreen,
+                ),
+                None => (None, None, None, false),
+            };
         let audio_exes = snapshot.audio.iter().map(|a| a.exe.clone()).collect();
 
         Self {
             timestamp_ms: snapshot.timestamp_ms,
             active_exe,
+            active_exe_path,
             active_title,
             workspace: snapshot.workspace.clone(),
             is_fullscreen,
@@ -161,6 +168,48 @@ impl LiveSnapshot {
             audio_exes,
             presence,
         }
+    }
+}
+
+/// Maps raw executable filenames into crisp human-readable app names for display.
+pub fn friendly_app_name(exe: &str) -> String {
+    let lower = exe.to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "code.exe" => Some("VS Code"),
+        "cursor.exe" => Some("Cursor"),
+        "wezterm-gui.exe" | "wezterm.exe" => Some("WezTerm"),
+        "windowsterminal.exe" => Some("Windows Terminal"),
+        "blender.exe" => Some("Blender"),
+        "brave.exe" => Some("Brave"),
+        "chrome.exe" => Some("Chrome"),
+        "msedge.exe" => Some("Edge"),
+        "firefox.exe" => Some("Firefox"),
+        "explorer.exe" => Some("File Explorer"),
+        "taskmgr.exe" => Some("Task Manager"),
+        "discord.exe" => Some("Discord"),
+        "spotify.exe" => Some("Spotify"),
+        "steam.exe" => Some("Steam"),
+        "obsidian.exe" => Some("Obsidian"),
+        "notion.exe" => Some("Notion"),
+        "zed.exe" => Some("Zed"),
+        "t3code.exe" | "t3-code.exe" => Some("T3 Code"),
+        "alacritty.exe" => Some("Alacritty"),
+        "powershell.exe" | "pwsh.exe" => Some("PowerShell"),
+        "cmd.exe" => Some("Command Prompt"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_owned();
+    }
+
+    let stem = exe
+        .strip_suffix(".exe")
+        .or_else(|| exe.strip_suffix(".EXE"))
+        .unwrap_or(exe);
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => exe.to_owned(),
     }
 }
 
@@ -174,6 +223,7 @@ mod tests {
             timestamp_ms: 0,
             primary: Some(WindowInfo {
                 exe: "chrome.exe".to_owned(),
+                exe_path: None,
                 title: "Blender Tutorial - YouTube".to_owned(),
                 pid: 42,
                 is_fullscreen: false,

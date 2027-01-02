@@ -108,14 +108,32 @@ mod windows_impl {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        WS_EX_TOOLWINDOW,
+        EnumChildWindows, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+        GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CAPTION, WS_EX_TOOLWINDOW,
     };
     use windows_sys::core::BOOL;
 
     const MIN_VISIBLE_SIDE_PX: i32 = 160;
+
+    /// Transient Windows shell processes that briefly grab focus during taskbar clicks,
+    /// Start menu popups, or tiling workspace switches and should never pollute activity logs.
+    const IGNORED_SHELL_EXES: &[&str] = &[
+        "searchhost.exe",
+        "searchapp.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+        "shellhost.exe",
+        "lockapp.exe",
+        "textinputhost.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "applicationframehost.exe",
+    ];
 
     pub fn foreground_window() -> (Option<WindowInfo>, HWND) {
         let hwnd: HWND = unsafe { GetForegroundWindow() };
@@ -123,8 +141,10 @@ mod windows_impl {
             return (None, std::ptr::null_mut());
         }
 
-        let info = build_window_info(hwnd);
-        (Some(info), hwnd)
+        match build_window_info(hwnd) {
+            Some(info) => (Some(info), hwnd),
+            None => (None, std::ptr::null_mut()),
+        }
     }
 
     /// Lists up to `limit` top-level visible, non-minimized secondary windows not fully covered
@@ -191,33 +211,106 @@ mod windows_impl {
             return 1;
         }
 
-        let title = window_title(hwnd);
-        if title.is_empty() {
-            return 1;
+        if let Some(info) = build_window_info(hwnd)
+            && !info.title.is_empty()
+            && !info.exe.eq_ignore_ascii_case("priority.exe")
+        {
+            collector.found.push(info);
         }
-
-        collector.found.push(build_window_info(hwnd));
         1
     }
 
-    fn build_window_info(hwnd: HWND) -> WindowInfo {
+    fn build_window_info(hwnd: HWND) -> Option<WindowInfo> {
         let mut pid: u32 = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
+
+        let class_name = window_class_name(hwnd);
+        let (mut exe, mut exe_path) = process_exe_info(pid)?;
+
+        // Unwrap UWP / Store apps hosted inside ApplicationFrameHost.exe.
+        if exe.eq_ignore_ascii_case("applicationframehost.exe")
+            && let Some(child_pid) = find_uwp_child_pid(hwnd, pid)
+            && let Some((child_exe, child_path)) = process_exe_info(child_pid)
+        {
+            pid = child_pid;
+            exe = child_exe;
+            exe_path = child_path;
+        }
+
+        // Only treat explorer.exe as an app when it is an actual File Explorer window
+        // (CabinetWClass), ignoring desktop/taskbar/tray/switcher chrome.
+        if exe.eq_ignore_ascii_case("explorer.exe") && class_name != "CabinetWClass" {
+            return None;
+        }
+
+        let lower = exe.to_ascii_lowercase();
+        if IGNORED_SHELL_EXES.contains(&lower.as_str()) {
+            return None;
+        }
+
         let title = window_title(hwnd);
-        let exe = process_exe_name(pid).unwrap_or_else(|| "unknown".to_owned());
         let is_fullscreen = is_window_fullscreen(hwnd);
 
-        WindowInfo {
+        Some(WindowInfo {
             exe,
+            exe_path: Some(exe_path),
             title,
             pid,
             is_fullscreen,
-        }
+        })
     }
 
+    struct UwpChildSearch {
+        host_pid: u32,
+        found_pid: Option<u32>,
+    }
+
+    fn find_uwp_child_pid(parent: HWND, host_pid: u32) -> Option<u32> {
+        let mut search = UwpChildSearch {
+            host_pid,
+            found_pid: None,
+        };
+        unsafe {
+            EnumChildWindows(
+                parent,
+                Some(enum_uwp_child_proc),
+                (&mut search as *mut UwpChildSearch) as LPARAM,
+            );
+        }
+        search.found_pid
+    }
+
+    unsafe extern "system" fn enum_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(lparam as *mut UwpChildSearch) };
+        let mut child_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut child_pid);
+        }
+        if child_pid != 0 && child_pid != search.host_pid {
+            search.found_pid = Some(child_pid);
+            return 0;
+        }
+        1
+    }
+
+    /// Distinguishes genuine borderless/D3D fullscreen games & video from tiled/maximized windows
+    /// (such as GlazeWM tiles filling a monitor without a taskbar).
     fn is_window_fullscreen(hwnd: HWND) -> bool {
+        let mut qstate = 0i32;
+        if unsafe { SHQueryUserNotificationState(&mut qstate) } == 0
+            && (qstate == QUNS_RUNNING_D3D_FULL_SCREEN || qstate == QUNS_BUSY)
+        {
+            return true;
+        }
+
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        let has_caption = (style & WS_CAPTION) == WS_CAPTION;
+        if has_caption {
+            return false;
+        }
+
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
             return false;
@@ -276,7 +369,21 @@ mod windows_impl {
         String::from_utf16_lossy(&buf[..written as usize])
     }
 
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let written = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if written <= 0 {
+            return String::new();
+        }
+
+        String::from_utf16_lossy(&buf[..written as usize])
+    }
+
     pub fn process_exe_name(pid: u32) -> Option<String> {
+        process_exe_info(pid).map(|(name, _)| name)
+    }
+
+    fn process_exe_info(pid: u32) -> Option<(String, String)> {
         if pid == 0 {
             return None;
         }
@@ -298,8 +405,9 @@ mod windows_impl {
         }
 
         let full = String::from_utf16_lossy(&buf[..size as usize]);
-        Path::new(&full)
+        let name = Path::new(&full)
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+            .map(|n| n.to_string_lossy().into_owned())?;
+        Some((name, full))
     }
 }

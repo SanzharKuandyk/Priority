@@ -8,7 +8,9 @@ mod ui;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let db_override = parse_db_arg(&args);
+    let db_override = parse_arg(&args, "--db").map(PathBuf::from);
+    let initial_tab = parse_arg(&args, "--tab");
+    let no_daemon = args.iter().any(|arg| arg == "--no-daemon");
 
     if args.iter().any(|arg| arg == "--once") {
         attach_parent_console();
@@ -70,16 +72,18 @@ fn main() {
 
     // Default launch: ensure the tiny headless tracker is running, then open the UI.
     // Closing the UI exits only this process so background RAM stays ~2.5 MB.
-    let _ = daemon::spawn_background_daemon();
-    if let Err(err) = ui::run(db_override) {
+    if !no_daemon {
+        let _ = daemon::spawn_background_daemon();
+    }
+    if let Err(err) = ui::run(db_override, initial_tab.as_deref()) {
         eprintln!("priority UI failed: {err}");
         std::process::exit(1);
     }
 }
 
-fn parse_db_arg(args: &[String]) -> Option<PathBuf> {
-    let idx = args.iter().position(|a| a == "--db")?;
-    args.get(idx + 1).map(PathBuf::from)
+fn parse_arg(args: &[String], flag: &str) -> Option<String> {
+    let idx = args.iter().position(|a| a == flag)?;
+    args.get(idx + 1).cloned()
 }
 
 #[cfg(all(windows, not(debug_assertions)))]
