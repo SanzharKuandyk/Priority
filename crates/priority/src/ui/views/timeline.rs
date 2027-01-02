@@ -413,7 +413,8 @@ fn draw_graphical_timeline(
                                 Pos2::new(bar.right() - 5.0, bar.bottom() - 2.0),
                             );
                             if inner.width() >= 24.0 {
-                                let clipped = painter.with_clip_rect(inner);
+                                let clipped =
+                                    painter.with_clip_rect(painter.clip_rect().intersect(inner));
                                 let app_label = if span.presence == PresenceState::Idle {
                                     "Idle / AFK".to_owned()
                                 } else {

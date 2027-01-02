@@ -427,33 +427,61 @@ fn focus_card_body(ui: &mut egui::Ui, state: &mut UiState) {
 }
 
 fn quick_start_bar(ui: &mut egui::Ui, state: &mut UiState) {
+    let wide = ui.available_width() >= 900.0;
     full_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Set up your daily commitments")
-                        .size(15.0)
-                        .strong()
-                        .color(Palette::TEXT),
-                );
-                ui.label(
-                    RichText::new(
-                        "Add goals (e.g. Coding, Blender, Gaming limit) so Priority scores your day automatically.",
-                    )
-                    .size(12.5)
-                    .color(Palette::TEXT_SECONDARY),
-                );
+        if wide {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Set up your daily commitments")
+                            .size(15.0)
+                            .strong()
+                            .color(Palette::TEXT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Add goals (e.g. Coding, Blender, Gaming limit) so Priority scores your day automatically.",
+                        )
+                        .size(12.5)
+                        .color(Palette::TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, "Create Custom Goal", ButtonKind::Secondary).clicked() {
+                        state.start_new_goal();
+                        state.active_tab = Tab::Goals;
+                    }
+                    if action_button(ui, "Add Starter Goals", ButtonKind::Primary).clicked() {
+                        state.pending_actions.push(UiAction::SeedStarterGoals);
+                    }
+                });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        } else {
+            ui.label(
+                RichText::new("Set up your daily commitments")
+                    .size(15.0)
+                    .strong()
+                    .color(Palette::TEXT),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Add goals (e.g. Coding, Blender, Gaming limit) so Priority scores your day automatically.",
+                )
+                .size(12.5)
+                .color(Palette::TEXT_SECONDARY),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if action_button(ui, "Add Starter Goals", ButtonKind::Primary).clicked() {
+                    state.pending_actions.push(UiAction::SeedStarterGoals);
+                }
                 if action_button(ui, "Create Custom Goal", ButtonKind::Secondary).clicked() {
                     state.start_new_goal();
                     state.active_tab = Tab::Goals;
                 }
-                if action_button(ui, "Add Starter Goals", ButtonKind::Primary).clicked() {
-                    state.pending_actions.push(UiAction::SeedStarterGoals);
-                }
             });
-        });
+        }
     });
 }
 

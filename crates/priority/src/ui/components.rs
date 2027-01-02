@@ -201,7 +201,7 @@ pub fn card_in_rect(ui: &mut egui::Ui, card_rect: Rect, body: impl FnOnce(&mut e
             .max_rect(inner)
             .layout(Layout::top_down(Align::Min)),
     );
-    child.set_clip_rect(card_rect.shrink(CARD_PAD - 2.0));
+    child.set_clip_rect(ui.clip_rect().intersect(card_rect.shrink(CARD_PAD - 2.0)));
     body(&mut child);
 }
 
@@ -251,7 +251,7 @@ pub fn equal_cards_row(
                     .max_rect(inner)
                     .layout(Layout::top_down(Align::Min)),
             );
-            child.set_clip_rect(inner.expand(2.0));
+            child.set_clip_rect(ui.clip_rect().intersect(inner.expand(2.0)));
             render(&mut child, idx + c);
         }
 

@@ -196,13 +196,19 @@ fn rasterize_mesh(
     }
 }
 
-fn render_state_to_png(state: &mut UiState, width: usize, height: usize, out_path: &Path) {
+fn render_state_to_png(
+    state: &mut UiState,
+    width: usize,
+    height: usize,
+    scroll_y: f32,
+    out_path: &Path,
+) {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut textures = TextureStore::new();
     let mut icons = AppIconCache::new();
 
-    let raw_input = RawInput {
+    let base_input = RawInput {
         screen_rect: Some(Rect::from_min_size(
             Pos2::ZERO,
             egui::vec2(width as f32, height as f32),
@@ -210,10 +216,25 @@ fn render_state_to_png(state: &mut UiState, width: usize, height: usize, out_pat
         ..Default::default()
     };
 
-    // Run 3 frames so fonts, icon textures, and scroll/layout measurements settle cleanly.
+    // Run frames so fonts, icon textures, and scroll/layout measurements settle cleanly.
     let mut final_primitives = Vec::new();
-    for _ in 0..3 {
-        let output = ctx.run_ui(raw_input.clone(), |ui| {
+    let frames = if scroll_y > 0.0 { 5 } else { 3 };
+    for frame_idx in 0..frames {
+        let mut input = base_input.clone();
+        if scroll_y > 0.0 && frame_idx == 2 {
+            input.events.push(egui::Event::PointerMoved(Pos2::new(
+                width as f32 * 0.5,
+                height as f32 * 0.5,
+            )));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -scroll_y),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let output = ctx.run_ui(input, |ui| {
             draw_shell(ui, state, &mut icons);
         });
         textures.apply_delta(&output.textures_delta);
@@ -621,7 +642,18 @@ fn render_ui_offscreen() {
         ] {
             let mut state = synthetic_state(tab);
             let path = out_dir.join(format!("{name}-{suffix}.png"));
-            render_state_to_png(&mut state, w, h, &path);
+            render_state_to_png(&mut state, w, h, 0.0, &path);
         }
+    }
+
+    // Verify scrolled states clip cleanly beneath the top bar with zero bleed-over.
+    for (tab, name, scroll_y) in [
+        (Tab::Today, "today", 95.0),
+        (Tab::Timeline, "timeline", 110.0),
+        (Tab::Insights, "insights", 95.0),
+    ] {
+        let mut state = synthetic_state(tab);
+        let path = out_dir.join(format!("{name}-scrolled.png"));
+        render_state_to_png(&mut state, 900, 760, scroll_y, &path);
     }
 }
